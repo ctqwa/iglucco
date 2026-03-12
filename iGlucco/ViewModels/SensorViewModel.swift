@@ -37,6 +37,12 @@ final class SensorViewModel: ObservableObject {
     @Published var lastBroadcastGlucose: Float?
     @Published var lastBroadcastTime: Date?
 
+    // MARK: - Published State: Chart Lines
+
+    @Published var chartShowAuto: Bool = true
+    @Published var chartShowRaw: Bool = false
+    @Published var chartShowDelta: Bool = false
+
     // MARK: - Published State: UI
 
     @Published var showingScanSheet: Bool = false
@@ -133,6 +139,19 @@ final class SensorViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .assign(to: &$currentSensorSerial)
 
+        // Chart line toggles
+        repository.$chartShowAuto
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$chartShowAuto)
+
+        repository.$chartShowRaw
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$chartShowRaw)
+
+        repository.$chartShowDelta
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$chartShowDelta)
+
         #if canImport(CoreNFC)
         // NFC state
         nfcManager.$sessionState
@@ -188,6 +207,20 @@ final class SensorViewModel: ObservableObject {
 
     func removeSensor(_ sensor: SensorInfo) {
         repository.removeSensor(serial: sensor.serial)
+    }
+
+    // MARK: - Chart Lines
+
+    func setChartShowAuto(_ enabled: Bool) {
+        repository.setChartLine(auto: enabled)
+    }
+
+    func setChartShowRaw(_ enabled: Bool) {
+        repository.setChartLine(raw: enabled)
+    }
+
+    func setChartShowDelta(_ enabled: Bool) {
+        repository.setChartLine(delta: enabled)
     }
 
     // MARK: - BLE Scanning
@@ -292,7 +325,10 @@ final class SensorViewModel: ObservableObject {
                 value: reading.rawValue,  // NFC gives raw values
                 rawValue: reading.rawValue,
                 rate: nil as Float?,
-                sensorSerial: result.sensorSerial
+                sensorSerial: result.sensorSerial,
+                rawI1: Float(0),
+                rawI2: Float(0),
+                sensorGlucose: Float(0)
             )
         }
         repository.storeReadings(readings)

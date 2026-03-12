@@ -1,16 +1,19 @@
 // iGlucco - iOS/Mac CGM Monitor
 // Views/Charts/GlucoseChartView.swift
 // Swift Charts glucose line chart with time range selector and target range overlay.
-// Supports 3 independent chart lines: Auto (calibrated), Raw (sensor), Delta (calibration offset).
+// Supports 3 independent chart lines: Auto (calibrated), Raw (electrode), Sensor (pre-cal).
 
 import SwiftUI
 import Charts
 
 /// Main glucose chart with time range selector, target range overlay, and color-coded points.
 /// Supports 3 independently toggled chart lines:
-/// - Auto (green gradient, solid, 2pt): calibrated glucose (`point.value`)
-/// - Raw (red/orange, solid, 1.5pt): raw sensor reading (`point.rawValue`), filtered to exclude fake values
-/// - Delta (blue, dashed, 1pt): calibration offset = auto - raw
+/// - Auto (green): factory-calibrated glucose (`point.value`) — what the official app shows
+/// - Raw (orange): raw electrode reading (`point.rawValue` = i1*10) — live F003 data only
+/// - Sensor (blue): pre-calibration sensor glucose (`point.sensorGlucose`) — from brief history
+///
+/// All lines use the same visual style (solid, uniform width). When only one line is
+/// enabled it becomes the primary line. Scrubbing shows values for ALL visible lines.
 struct GlucoseChartView: View {
     let data: [GlucosePoint]
     let targetLow: Float
@@ -18,12 +21,20 @@ struct GlucoseChartView: View {
     let unit: GlucoseUnit
     var showAuto: Bool = true
     var showRaw: Bool = false
-    var showDelta: Bool = false
+    var showDelta: Bool = false  // internally "delta" but now shows sensorGlucose as absolute line
     @Binding var selectedTimeRange: TimeRange
     var colorForValue: (Float) -> Color = { _ in .green }
 
     @State private var selectedPoint: GlucosePoint?
     @State private var rawSelectedDate: Date?
+
+    /// The number of enabled lines — used to determine if a single line should be primary.
+    private var enabledLineCount: Int {
+        (showAuto ? 1 : 0) + (showRaw ? 1 : 0) + (showDelta ? 1 : 0)
+    }
+
+    /// Uniform line width for all chart lines.
+    private var lineWidth: CGFloat { 2 }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -36,9 +47,10 @@ struct GlucoseChartView: View {
             } else {
                 chart
                     .frame(height: 220)
+                    .clipped()
             }
 
-            // Selected point detail
+            // Selected point detail (shows ALL visible lines)
             if let point = selectedPoint {
                 selectedPointDetail(point)
             }
@@ -47,12 +59,15 @@ struct GlucoseChartView: View {
 
     // MARK: - Filtered Data
 
-    /// Data points where raw and auto values genuinely differ.
-    /// Excludes F003 live data (rawValue == value) and zero rawValues.
+    /// Data points that have raw/pre-cal data for the Raw chart line.
+    /// Live: rawValue = i1*10 (electrode ADC). History: rawValue = sensorGlucose (pre-cal from 0x24).
     private var rawFilteredData: [GlucosePoint] {
-        data.filter { point in
-            point.rawValue > 0 && abs(point.value - point.rawValue) > 0.1
-        }
+        data.filter { $0.rawValue > 0 }
+    }
+
+    /// Data points that have pre-calibration sensor glucose (sensorGlucose > 0).
+    private var sensorFilteredData: [GlucosePoint] {
+        data.filter { $0.sensorGlucose > 0 }
     }
 
     // MARK: - Chart
@@ -79,7 +94,7 @@ struct GlucoseChartView: View {
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [5, 3]))
                 .foregroundStyle(.orange.opacity(0.5))
 
-            // Auto line (calibrated glucose) — green gradient, solid, 2pt
+            // Auto line (calibrated glucose) — green, solid, uniform width
             if showAuto {
                 ForEach(data.filter { $0.value > 0 }) { point in
                     LineMark(
@@ -87,27 +102,25 @@ struct GlucoseChartView: View {
                         y: .value("Glucose", point.value),
                         series: .value("Series", "Auto")
                     )
-                    .foregroundStyle(.linearGradient(
-                        colors: [.red, .green, .green, .orange],
-                        startPoint: .bottom,
-                        endPoint: .top
-                    ))
-                    .lineStyle(StrokeStyle(lineWidth: 2))
+                    .foregroundStyle(.green)
+                    .lineStyle(StrokeStyle(lineWidth: lineWidth))
                     .interpolationMethod(.catmullRom)
                 }
 
-                // Auto data points (dots)
-                ForEach(data.filter { $0.value > 0 }) { point in
-                    PointMark(
-                        x: .value("Time", point.timestamp),
-                        y: .value("Glucose", point.value)
-                    )
-                    .foregroundStyle(colorForValue(point.value))
-                    .symbolSize(data.count > 100 ? 8 : 20)
+                // Data point dots (small, only when not too many points)
+                if data.count <= 100 {
+                    ForEach(data.filter { $0.value > 0 }) { point in
+                        PointMark(
+                            x: .value("Time", point.timestamp),
+                            y: .value("Glucose", point.value)
+                        )
+                        .foregroundStyle(colorForValue(point.value))
+                        .symbolSize(16)
+                    }
                 }
             }
 
-            // Raw line (sensor electrode reading) — orange, solid, 1.5pt
+            // Raw line (sensor electrode reading) — orange, solid, uniform width
             if showRaw && !rawFilteredData.isEmpty {
                 ForEach(rawFilteredData) { point in
                     LineMark(
@@ -115,38 +128,61 @@ struct GlucoseChartView: View {
                         y: .value("Glucose", point.rawValue),
                         series: .value("Series", "Raw")
                     )
-                    .foregroundStyle(.orange.opacity(0.7))
-                    .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    .foregroundStyle(.orange)
+                    .lineStyle(StrokeStyle(lineWidth: lineWidth))
                     .interpolationMethod(.catmullRom)
                 }
             }
 
-            // Delta line (calibration offset = auto - raw) — blue, dashed, 1pt
-            if showDelta && !rawFilteredData.isEmpty {
-                ForEach(rawFilteredData) { point in
+            // Sensor line (pre-calibration glucose = sensorGlucose) — blue, solid, uniform width
+            if showDelta && !sensorFilteredData.isEmpty {
+                ForEach(sensorFilteredData) { point in
                     LineMark(
                         x: .value("Time", point.timestamp),
-                        y: .value("Glucose", point.value - point.rawValue),
-                        series: .value("Series", "Delta")
+                        y: .value("Glucose", point.sensorGlucose),
+                        series: .value("Series", "Sensor")
                     )
-                    .foregroundStyle(.blue.opacity(0.6))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    .foregroundStyle(.blue)
+                    .lineStyle(StrokeStyle(lineWidth: lineWidth))
                     .interpolationMethod(.catmullRom)
                 }
             }
 
-            // Selection indicator
+            // Selection indicator — vertical rule + dot for each visible line
             if let selected = selectedPoint {
                 RuleMark(x: .value("Selected", selected.timestamp))
                     .foregroundStyle(.secondary)
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
-                PointMark(
-                    x: .value("Time", selected.timestamp),
-                    y: .value("Glucose", selected.value)
-                )
-                .foregroundStyle(.primary)
-                .symbolSize(60)
+                // Auto dot
+                if showAuto && selected.value > 0 {
+                    PointMark(
+                        x: .value("Time", selected.timestamp),
+                        y: .value("Glucose", selected.value)
+                    )
+                    .foregroundStyle(.green)
+                    .symbolSize(60)
+                }
+
+                // Raw dot
+                if showRaw && selected.rawValue > 0 {
+                    PointMark(
+                        x: .value("Time", selected.timestamp),
+                        y: .value("Glucose", selected.rawValue)
+                    )
+                    .foregroundStyle(.orange)
+                    .symbolSize(60)
+                }
+
+                // Sensor dot (pre-calibration glucose)
+                if showDelta && selected.sensorGlucose > 0 {
+                    PointMark(
+                        x: .value("Time", selected.timestamp),
+                        y: .value("Glucose", selected.sensorGlucose)
+                    )
+                    .foregroundStyle(.blue)
+                    .symbolSize(60)
+                }
             }
         }
         .chartYScale(domain: yAxisRange)
@@ -208,60 +244,57 @@ struct GlucoseChartView: View {
 
     // MARK: - Selected Point Detail
 
+    /// Shows values for ALL visible chart lines at the scrubbed position.
     private func selectedPointDetail(_ point: GlucosePoint) -> some View {
-        let hasDistinctRaw = point.rawValue > 0 && abs(point.value - point.rawValue) > 0.1
+        let hasRaw = point.rawValue > 0
+        let hasSensor = point.sensorGlucose > 0
 
-        return VStack(spacing: 4) {
-            HStack {
-                // Auto value (always shown)
-                Text(unit.format(point.value))
-                    .font(.headline.monospacedDigit())
-                    .foregroundStyle(colorForValue(point.value))
-
-                if showAuto {
-                    Text("Auto")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+        return HStack {
+            // Auto value
+            if showAuto && point.value > 0 {
+                HStack(spacing: 2) {
+                    Circle().fill(.green).frame(width: 6, height: 6)
+                    Text(unit.format(point.value))
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(colorForValue(point.value))
                 }
-
-                // Raw value
-                if showRaw && hasDistinctRaw {
-                    Text("|")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    Text(unit.format(point.rawValue))
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.orange)
-                    Text("Raw")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-
-                // Delta value
-                if showDelta && hasDistinctRaw {
-                    Text("|")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    let delta = point.value - point.rawValue
-                    let sign = delta >= 0 ? "+" : ""
-                    Text("\(sign)\(unit.format(abs(delta)))")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.blue)
-                    Text("Delta")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-
-                Text(unit.label)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                Text(point.timestamp, format: .dateTime.hour().minute())
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
+
+            // Raw value
+            if showRaw && hasRaw {
+                if showAuto {
+                    Text("|").font(.caption).foregroundStyle(.tertiary)
+                }
+                HStack(spacing: 2) {
+                    Circle().fill(.orange).frame(width: 6, height: 6)
+                    Text(unit.format(point.rawValue))
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            // Sensor value (pre-calibration glucose)
+            if showDelta && hasSensor {
+                if showAuto || showRaw {
+                    Text("|").font(.caption).foregroundStyle(.tertiary)
+                }
+                HStack(spacing: 2) {
+                    Circle().fill(.blue).frame(width: 6, height: 6)
+                    Text(unit.format(point.sensorGlucose))
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            Text(unit.label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Text(point.timestamp, format: .dateTime.hour().minute())
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .padding(.horizontal)
         .padding(.vertical, 4)
@@ -305,7 +338,7 @@ struct GlucoseChartView: View {
             allValues.append(contentsOf: rawFilteredData.map(\.rawValue))
         }
         if showDelta {
-            allValues.append(contentsOf: rawFilteredData.map { $0.value - $0.rawValue })
+            allValues.append(contentsOf: sensorFilteredData.map(\.sensorGlucose))
         }
 
         // Fallback if no data or no lines enabled
@@ -369,7 +402,10 @@ struct GlucoseChartView: View {
             rawValue: auto - Float.random(in: 5...15),
             timestamp: Date().addingTimeInterval(TimeInterval(-i * 180)),
             rate: Float.random(in: -2...2),
-            sensorSerial: "ABC123"
+            sensorSerial: "ABC123",
+            rawI1: Float.random(in: 5...20),
+            rawI2: Float.random(in: 20...40),
+            sensorGlucose: auto + Float.random(in: -10...5)  // pre-cal value near auto
         )
     }
 

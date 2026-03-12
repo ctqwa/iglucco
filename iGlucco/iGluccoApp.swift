@@ -63,11 +63,29 @@ struct iGluccoApp: App {
         _sensorViewModel = StateObject(wrappedValue: SensorViewModel(repository: repo, bleManager: ble))
         #endif
 
-        // Run crypto self-test immediately at startup (before UI appears)
+        #if DEBUG
+        // Run crypto self-test at startup (debug builds only)
         AiDexCryptoEngine.runSelfTest()
+        #endif
 
         // One-time migration: purge corrupt readings from old u16 brief history parser
         repo.migrateCorruptBriefHistoryIfNeeded()
+
+        // One-time migration: purge readings where rawValue was set to autoValue
+        // (wrong fallback when no i2 data exists)
+        repo.migrateCorruptRawFallbackIfNeeded()
+
+        // One-time migration: purge readings without valid sensorGlucose data
+        // (field added after initial data collection, old readings have sensorGlucose=0)
+        repo.migrateSensorGlucoseFieldIfNeeded()
+
+        // One-time migrations
+        repo.migrateHistoryFormatV2IfNeeded()
+        repo.migrateHistoryFormatV3IfNeeded()
+        repo.migrateHistoryFormatV4IfNeeded()
+        repo.migrateHistoryFormatV5IfNeeded()
+        repo.migrateHistoryFormatV6IfNeeded()
+        repo.migrateHistoryFormatV7IfNeeded()
     }
 
     // MARK: - Body
@@ -133,7 +151,7 @@ struct iGluccoApp: App {
         let ns = nightscoutService
         let hk = healthKitManager
 
-        bleManager.onGlucoseReading = { (value: Float, rawValue: Float, rate: Float?, sensorSerial: String) in
+        bleManager.onGlucoseReading = { (value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, rate: Float?, sensorSerial: String) in
             Task { @MainActor in
                 // Store the reading
                 repo.storeReading(
@@ -141,7 +159,10 @@ struct iGluccoApp: App {
                     value: value,
                     rawValue: rawValue,
                     rate: rate,
-                    sensorSerial: sensorSerial
+                    sensorSerial: sensorSerial,
+                    rawI1: rawI1,
+                    rawI2: rawI2,
+                    sensorGlucose: sensorGlucose
                 )
 
                 // Evaluate alerts
@@ -182,10 +203,10 @@ struct iGluccoApp: App {
         }
 
         // Wire BLE history readings → repository (batch store for backfill)
-        bleManager.onHistoryReadings = { (readings: [(timestamp: Date, value: Float, rawValue: Float, sensorSerial: String)]) in
+        bleManager.onHistoryReadings = { (readings: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)]) in
             Task { @MainActor in
                 let batch = readings.map { r in
-                    (timestamp: r.timestamp, value: r.value, rawValue: r.rawValue, rate: nil as Float?, sensorSerial: r.sensorSerial)
+                    (timestamp: r.timestamp, value: r.value, rawValue: r.rawValue, rate: nil as Float?, sensorSerial: r.sensorSerial, rawI1: r.rawI1, rawI2: r.rawI2, sensorGlucose: r.sensorGlucose)
                 }
                 repo.storeReadings(batch)
                 dlog("[iGluccoApp] Stored \(batch.count) history readings from sensor")

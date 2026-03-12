@@ -212,17 +212,13 @@ final class DashboardViewModel: ObservableObject {
         currentUnit = unit.label
         lastReadingTime = reading.timestamp
 
-        // Secondary display: show raw and/or delta when those toggles are on
-        // and the raw value actually differs from auto (F003 live data has them identical)
-        let hasDistinctRaw = abs(reading.value - reading.rawValue) > 0.1
-        if chartShowRaw && hasDistinctRaw {
+        // Secondary display: show raw and/or sensor pre-cal when those toggles are on
+        if chartShowRaw && reading.rawValue > 0 {
             secondaryGlucose = unit.format(reading.rawValue)
             secondaryLabel = "Raw"
-        } else if chartShowDelta && hasDistinctRaw {
-            let delta = reading.value - reading.rawValue
-            let sign = delta >= 0 ? "+" : ""
-            secondaryGlucose = "\(sign)\(unit.format(abs(delta)))"
-            secondaryLabel = "Delta"
+        } else if chartShowDelta && reading.sensorGlucose > 0 {
+            secondaryGlucose = unit.format(reading.sensorGlucose)
+            secondaryLabel = "Sensor"
         } else {
             secondaryGlucose = ""
             secondaryLabel = ""

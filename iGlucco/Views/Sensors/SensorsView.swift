@@ -32,6 +32,22 @@ struct SensorsView: View {
                                     }
                                 }
                         }
+
+                        // Chart mode toggles — per-sensor, shown under the active sensor card
+                        Toggle("Auto (Calibrated)", isOn: Binding(
+                            get: { viewModel.chartShowAuto },
+                            set: { viewModel.setChartShowAuto($0) }
+                        ))
+
+                        Toggle("Raw", isOn: Binding(
+                            get: { viewModel.chartShowRaw },
+                            set: { viewModel.setChartShowRaw($0) }
+                        ))
+
+                        Toggle("Sensor (Pre-Cal)", isOn: Binding(
+                            get: { viewModel.chartShowDelta },
+                            set: { viewModel.setChartShowDelta($0) }
+                        ))
                     }
                 }
 

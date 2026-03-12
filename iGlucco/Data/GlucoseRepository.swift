@@ -54,9 +54,25 @@ final class GlucoseRepository: ObservableObject {
         }
         targetLow = defaults.float(forKey: "target_low") > 0 ? defaults.float(forKey: "target_low") : 70
         targetHigh = defaults.float(forKey: "target_high") > 0 ? defaults.float(forKey: "target_high") : 180
-        chartShowAuto = defaults.object(forKey: "chart_show_auto") as? Bool ?? true
-        chartShowRaw = defaults.bool(forKey: "chart_show_raw")
-        chartShowDelta = defaults.bool(forKey: "chart_show_delta")
+        // Chart modes loaded per-sensor; start with defaults until a sensor is set
+        chartShowAuto = true
+        chartShowRaw = false
+        chartShowDelta = false
+    }
+
+    /// Reload chart mode preferences for the given sensor serial.
+    /// Uses per-sensor UserDefaults keys: `chart_show_auto_<serial>`, etc.
+    /// Defaults: auto=true, raw=false, delta=false for sensors without saved prefs.
+    private func loadChartModesForSensor(_ serial: String) {
+        guard !serial.isEmpty else {
+            chartShowAuto = true
+            chartShowRaw = false
+            chartShowDelta = false
+            return
+        }
+        chartShowAuto = defaults.object(forKey: "chart_show_auto_\(serial)") as? Bool ?? true
+        chartShowRaw = defaults.bool(forKey: "chart_show_raw_\(serial)")
+        chartShowDelta = defaults.bool(forKey: "chart_show_delta_\(serial)")
     }
 
     func setUnit(_ newUnit: GlucoseUnit) {
@@ -74,24 +90,26 @@ final class GlucoseRepository: ObservableObject {
     }
 
     func setChartLine(auto: Bool? = nil, raw: Bool? = nil, delta: Bool? = nil) {
+        let serial = currentSensorSerial
+        let suffix = serial.isEmpty ? "" : "_\(serial)"
         if let auto = auto {
             chartShowAuto = auto
-            defaults.set(auto, forKey: "chart_show_auto")
+            defaults.set(auto, forKey: "chart_show_auto\(suffix)")
         }
         if let raw = raw {
             chartShowRaw = raw
-            defaults.set(raw, forKey: "chart_show_raw")
+            defaults.set(raw, forKey: "chart_show_raw\(suffix)")
         }
         if let delta = delta {
             chartShowDelta = delta
-            defaults.set(delta, forKey: "chart_show_delta")
+            defaults.set(delta, forKey: "chart_show_delta\(suffix)")
         }
     }
 
     // MARK: - Store Reading
 
     /// Store a new glucose reading from a sensor. Values must be in mg/dL.
-    func storeReading(timestamp: Date, value: Float, rawValue: Float, rate: Float?, sensorSerial: String) {
+    func storeReading(timestamp: Date, value: Float, rawValue: Float, rate: Float?, sensorSerial: String, rawI1: Float = 0, rawI2: Float = 0, sensorGlucose: Float = 0) {
         // Skip invalid readings
         guard value > 0 || rawValue > 0 else { return }
 
@@ -100,7 +118,10 @@ final class GlucoseRepository: ObservableObject {
             sensorSerial: sensorSerial,
             value: value,
             rawValue: rawValue,
-            rate: rate
+            rate: rate,
+            rawI1: rawI1,
+            rawI2: rawI2,
+            sensorGlucose: sensorGlucose
         )
 
         modelContext.insert(reading)
@@ -122,7 +143,7 @@ final class GlucoseRepository: ObservableObject {
     }
 
     /// Batch store readings (for backfill or import)
-    func storeReadings(_ readings: [(timestamp: Date, value: Float, rawValue: Float, rate: Float?, sensorSerial: String)]) {
+    func storeReadings(_ readings: [(timestamp: Date, value: Float, rawValue: Float, rate: Float?, sensorSerial: String, rawI1: Float, rawI2: Float, sensorGlucose: Float)]) {
         for r in readings {
             // Skip invalid readings (same guard as storeReading single path)
             guard r.value > 0 || r.rawValue > 0 else { continue }
@@ -132,7 +153,10 @@ final class GlucoseRepository: ObservableObject {
                 sensorSerial: r.sensorSerial,
                 value: r.value,
                 rawValue: r.rawValue,
-                rate: r.rate
+                rate: r.rate,
+                rawI1: r.rawI1,
+                rawI2: r.rawI2,
+                sensorGlucose: r.sensorGlucose
             )
             modelContext.insert(persisted)
         }
@@ -227,6 +251,7 @@ final class GlucoseRepository: ObservableObject {
             // Set current sensor to most recent active
             if let active = sensors.first(where: { $0.sensorStatus.isUsable }) {
                 currentSensorSerial = active.serial
+                loadChartModesForSensor(active.serial)
             }
         } catch {
             activeSensors = []
@@ -281,6 +306,7 @@ final class GlucoseRepository: ObservableObject {
 
         try? modelContext.save()
         currentSensorSerial = info.serial
+        loadChartModesForSensor(info.serial)
         loadSensors()
         loadHistory()  // Reload history for the (possibly new) current sensor
     }
@@ -297,6 +323,7 @@ final class GlucoseRepository: ObservableObject {
 
     func switchSensor(to serial: String) {
         currentSensorSerial = serial
+        loadChartModesForSensor(serial)
         defaults.set(serial, forKey: "current_sensor_serial")
         loadHistory()
     }
@@ -404,6 +431,7 @@ final class GlucoseRepository: ObservableObject {
         glucoseHistory = []
         activeSensors = []
         currentSensorSerial = ""
+        loadChartModesForSensor("")
     }
 
     /// One-time migration: purge all glucose readings that have corrupt rawValues
@@ -441,6 +469,298 @@ final class GlucoseRepository: ObservableObject {
             currentReading = nil
 
             print("[iGlucco] Migration: deleted \(readingCount) readings with corrupt rawValues from old u16 parser. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// One-time migration: purge readings with corrupt rawValues from the old
+    /// "rawValue = autoValue" fallback. Previously, history entries without i2 data
+    /// had rawValue set to the calibrated auto value, causing the Raw chart line
+    /// to appear flat/wrong. Now rawValue = 0 when no i2 data exists.
+    ///
+    /// Deletes all readings and resets incremental fetch offsets so history
+    /// re-fetches with corrected rawValue logic on next connection.
+    func migrateCorruptRawFallbackIfNeeded() {
+        let migrationKey = "aidex_raw_fallback_migration_done"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            // Reset incremental fetch offsets so history re-fetches from the beginning
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration: deleted \(readingCount) readings with corrupt rawValue=autoValue fallback. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// One-time migration: purge readings that lack valid sensorGlucose data.
+    /// The `sensorGlucose` field was added after initial data collection, so old
+    /// readings have sensorGlucose=0 (SwiftData default). This causes the Sensor
+    /// (Pre-Cal) chart line to show nothing for old data. Purging forces a full
+    /// history re-fetch which will populate sensorGlucose from brief history entries.
+    ///
+    /// Only runs once — sets `aidex_sensor_glucose_migration_done` flag in UserDefaults.
+    func migrateSensorGlucoseFieldIfNeeded() {
+        let migrationKey = "aidex_sensor_glucose_migration_done"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            // Reset incremental fetch offsets so history re-fetches from the beginning
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration: deleted \(readingCount) readings without sensorGlucose data. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// One-time migration: purge all readings because the history entry format was
+    /// completely wrong — brief entries were parsed as 5 bytes (should be 2) and raw
+    /// entries were parsed as 2 bytes (should be 5). This caused:
+    ///   1. Brief glucose read as u8 instead of 10-bit packed → Sensor (Pre-Cal) line too low
+    ///   2. Raw history had no i1/i2/vc data → Raw chart line empty for history
+    ///
+    /// After purging, the corrected parsers will re-fetch on next connection:
+    ///   - Brief (0x24): 2-byte entries, glucose = byte[0] | ((byte[1] & 0x03) << 8)
+    ///   - Raw (0x23): 5-byte entries, i1/i2 u16LE/100, vc u8/100, rawMgDl = i1*10
+    ///
+    /// Only runs once — sets `aidex_history_format_v2_migration_done` flag.
+    func migrateHistoryFormatV2IfNeeded() {
+        let migrationKey = "aidex_history_format_v2_migration_done"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            // Reset incremental fetch offsets so history re-fetches from the beginning
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration v2: deleted \(readingCount) readings with wrong history entry sizes (brief=5→2, raw=2→5). History will re-fetch with corrected parsers on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v3: Clear history data contaminated by brief-fallback spikes.
+    /// Previous code used brief (0x24) values as fallback for Auto when raw (0x23) was missing,
+    /// which injected garbage values (e.g. 408, 865 mg/dL) into the Auto line.
+    func migrateHistoryFormatV3IfNeeded() {
+        let migrationKey = "aidex_history_format_v3_no_fallback"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration v3: deleted \(readingCount) readings with brief-fallback spike contamination. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v4: Clear history data with corrupt brief values from wrong entry size.
+    /// Previous code parsed GET_HISTORIES (0x24) as 2-byte entries with 10-bit packed glucose,
+    /// but the actual wire format is 5-byte entries with u16 LE centi-mmol/L glucose.
+    /// Reading 2-byte entries from 5-byte data misaligns everything and produces garbage
+    /// sensorGlucose/rawValue.
+    func migrateHistoryFormatV4IfNeeded() {
+        let migrationKey = "aidex_history_format_v4_brief_5byte"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration v4: deleted \(readingCount) readings with corrupt brief (2-byte→5-byte fix). History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v5: Clear history data with corrupt brief values from wrong 5-byte entry size.
+    /// Previous code parsed GET_HISTORIES (0x24) as 5-byte entries, but the actual wire format
+    /// is 2-byte entries with u16 LE centi-mmol/L glucose. The 5-byte stride on 2-byte data
+    /// caused misaligned reads after entry 0 of each page, producing sentinel spikes (654 mmol/L)
+    /// and wrong offset assignments.
+    func migrateHistoryFormatV5IfNeeded() {
+        let migrationKey = "aidex_history_format_v5_brief_2byte"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration v5: deleted \(readingCount) readings with corrupt brief (5-byte→2-byte fix). History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v6: Clear history data with corrupt brief values from wrong encoding.
+    /// Previous code parsed GET_HISTORIES (0x24) entries as u16 LE centi-mmol/L, but the actual
+    /// wire format is 10-bit packed mg/dL (identical to raw 0x23). The wrong encoding caused
+    /// sensorGlucose values ~10x too high (e.g. 380 mg/dL instead of 63 mg/dL), producing
+    /// solid blocks at ~20 mmol/L on the Sensor/Raw chart lines and massive data loss from
+    /// incorrect sentinel filtering.
+    func migrateHistoryFormatV6IfNeeded() {
+        let migrationKey = "aidex_history_format_v6_brief_10bit"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration v6: deleted \(readingCount) readings with corrupt brief encoding (u16 centi-mmol/L → 10-bit packed mg/dL fix). History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v7: Clear history data parsed with wrong brief entry size.
+    /// Previous code parsed GET_HISTORIES (0x24) wire data as 2-byte entries, but the actual
+    /// wire format uses 5-byte entries (i1_u16LE, i2_u16LE, vc_u8). Parsing with a 2-byte
+    /// stride caused the parser to read i2 bytes as glucose, producing wildly oscillating
+    /// sensorGlucose values (0-900+ mg/dL) on the Sensor (blue) chart line.
+    func migrateHistoryFormatV7IfNeeded() {
+        let migrationKey = "aidex_history_format_v7_brief_5byte_wire"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration v7: deleted \(readingCount) readings with wrong brief entry size (2-byte → 5-byte wire format fix). History will re-fetch on next connection.")
         }
 
         defaults.set(true, forKey: migrationKey)

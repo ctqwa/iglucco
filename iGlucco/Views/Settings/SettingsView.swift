@@ -34,24 +34,6 @@ struct SettingsView: View {
                     }
                 }
 
-                // Chart lines
-                Section("Chart Lines") {
-                    Toggle("Auto (Calibrated)", isOn: Binding(
-                        get: { viewModel.chartShowAuto },
-                        set: { viewModel.setChartShowAuto($0) }
-                    ))
-
-                    Toggle("Raw (Sensor)", isOn: Binding(
-                        get: { viewModel.chartShowRaw },
-                        set: { viewModel.setChartShowRaw($0) }
-                    ))
-
-                    Toggle("Calibration Delta", isOn: Binding(
-                        get: { viewModel.chartShowDelta },
-                        set: { viewModel.setChartShowDelta($0) }
-                    ))
-                }
-
                 // Target range
                 Section("Target Range") {
                     HStack {

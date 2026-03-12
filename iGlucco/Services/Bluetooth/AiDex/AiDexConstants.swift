@@ -577,7 +577,7 @@ enum AiDexF002Opcode {
     /// Get raw history page (2-byte entries: raw_glucose + flags)
     static let getHistoriesRaw: UInt8 = 0x23
 
-    /// Get brief/calibrated history page (5-byte entries)
+    /// Get brief/calibrated history page (2-byte entries: sensor_glucose + flags, 10-bit packed)
     static let getHistories: UInt8 = 0x24
 
     /// Get calibration range

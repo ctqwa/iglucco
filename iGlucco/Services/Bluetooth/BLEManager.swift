@@ -85,8 +85,8 @@ final class BLEManager: NSObject, ObservableObject {
     // MARK: Callbacks
 
     /// Called when a new glucose reading is received from a sensor
-    /// Parameters: (value mg/dL, rawValue mg/dL, rate mg/dL/min or nil, sensorSerial)
-    var onGlucoseReading: ((Float, Float, Float?, String) -> Void)?
+    /// Parameters: (value mg/dL, rawValue mg/dL, rawI1, rawI2, sensorGlucose mg/dL, rate mg/dL/min or nil, sensorSerial)
+    var onGlucoseReading: ((Float, Float, Float, Float, Float, Float?, String) -> Void)?
 
     /// Called when sensor info is updated
     var onSensorInfo: ((SensorInfo) -> Void)?
@@ -96,8 +96,8 @@ final class BLEManager: NSObject, ObservableObject {
     var onPairingError: ((String) -> Void)?
 
     /// Called when history readings have been fetched and need to be stored.
-    /// Parameters: array of (timestamp, valueMgDl, rawValueMgDl, sensorSerial)
-    var onHistoryReadings: (([(timestamp: Date, value: Float, rawValue: Float, sensorSerial: String)]) -> Void)?
+    /// Parameters: array of (timestamp, valueMgDl, rawValueMgDl, rawI1, rawI2, sensorGlucose, sensorSerial)
+    var onHistoryReadings: (([(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)]) -> Void)?
 
     /// Called to look up a previously persisted sensor by serial (for start date preservation).
     var lookupPersistedSensor: ((String) -> SensorInfo?)?
@@ -150,10 +150,10 @@ final class BLEManager: NSObject, ObservableObject {
     // MARK: - AiDex Callback Wiring
 
     private func setupAiDexCallbacks() {
-        aidexManager.onGlucoseReading = { [weak self] glucoseMgDl, rawValue, i1, i2, serial in
+        aidexManager.onGlucoseReading = { [weak self] glucoseMgDl, rawValue, i1, i2, sensorGlucose, serial in
             guard let self = self else { return }
             // Forward to the unified callback — rate is not provided by AiDex live data
-            self.onGlucoseReading?(glucoseMgDl, rawValue, nil, serial)
+            self.onGlucoseReading?(glucoseMgDl, rawValue, i1, i2, sensorGlucose, nil, serial)
         }
 
         aidexManager.onSensorInfo = { [weak self] sensorInfo in
@@ -596,7 +596,7 @@ final class BLEManager: NSObject, ObservableObject {
         let rate: Float? = data.count >= 6 ? Float(Int16(data[4]) | (Int16(data[5]) << 8)) / 10.0 : nil
 
         if valueMgdl > 20 && valueMgdl < 500 {
-            onGlucoseReading?(valueMgdl / 10.0, rawMgdl / 10.0, rate, sensorSerial)
+            onGlucoseReading?(valueMgdl / 10.0, rawMgdl / 10.0, 0, 0, 0, rate, sensorSerial)
         }
     }
 
@@ -608,7 +608,7 @@ final class BLEManager: NSObject, ObservableObject {
         let rawMgdl = Float(UInt16(data[3]) | (UInt16(data[4]) << 8)) / 10.0
 
         if valueMgdl > 2 && valueMgdl < 500 {
-            onGlucoseReading?(valueMgdl, rawMgdl, nil, sensorSerial)
+            onGlucoseReading?(valueMgdl, rawMgdl, 0, 0, 0, nil, sensorSerial)
         }
     }
 
@@ -620,7 +620,7 @@ final class BLEManager: NSObject, ObservableObject {
         let rate = Float(trend) / 10.0
 
         if valueMgdl > 20 && valueMgdl < 500 {
-            onGlucoseReading?(valueMgdl, valueMgdl, rate, sensorSerial)
+            onGlucoseReading?(valueMgdl, valueMgdl, 0, 0, 0, rate, sensorSerial)
         }
     }
 
@@ -631,7 +631,7 @@ final class BLEManager: NSObject, ObservableObject {
         let rawMgdl = Float(UInt16(data[2]) | (UInt16(data[3]) << 8)) / 10.0
 
         if valueMgdl > 2 && valueMgdl < 500 {
-            onGlucoseReading?(valueMgdl, rawMgdl, nil, sensorSerial)
+            onGlucoseReading?(valueMgdl, rawMgdl, 0, 0, 0, nil, sensorSerial)
         }
     }
 
@@ -651,7 +651,7 @@ final class BLEManager: NSObject, ObservableObject {
         }
 
         if valueMgdl > 20 && valueMgdl < 500 {
-            onGlucoseReading?(valueMgdl, valueMgdl, nil, sensorSerial)
+            onGlucoseReading?(valueMgdl, valueMgdl, 0, 0, 0, nil, sensorSerial)
         }
     }
 
@@ -822,7 +822,7 @@ final class BLEManager: NSObject, ObservableObject {
         // Deliver glucose to the pipeline using the bare serial
         // rate is not directly available from broadcast, but we could compute it
         // from consecutive readings in the future
-        onGlucoseReading?(glucoseMgDl, glucoseMgDl, nil, bareSerial)
+        onGlucoseReading?(glucoseMgDl, glucoseMgDl, 0, 0, 0, nil, bareSerial)
 
         return true
     }

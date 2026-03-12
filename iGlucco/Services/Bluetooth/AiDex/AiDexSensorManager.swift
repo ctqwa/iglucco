@@ -71,8 +71,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     @Published private(set) var phase: AiDexConnectionPhase = .disconnected
     @Published private(set) var batteryLevel: Int?
     @Published private(set) var sensorState: AiDexSensorState = .unknown
-    @Published private(set) var lastGlucoseFrame: AiDexGlucoseFrame?
-    @Published private(set) var lastStatusFrame: AiDexStatusFrame?
     @Published private(set) var framesReceived: Int = 0
     @Published private(set) var dataFramesReceived: Int = 0
     @Published private(set) var statusFramesReceived: Int = 0
@@ -80,8 +78,8 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     // MARK: - Callbacks
 
     /// Called when a valid glucose reading is parsed from F003
-    /// Parameters: (glucoseMgDl, rawValue, i1, i2, sensorSerial)
-    var onGlucoseReading: ((Float, Float, Float, Float, String) -> Void)?
+    /// Parameters: (glucoseMgDl, rawValue, i1, i2, sensorGlucose, sensorSerial)
+    var onGlucoseReading: ((Float, Float, Float, Float, Float, String) -> Void)?
 
     /// Called when sensor info changes (status, battery, etc.)
     var onSensorInfo: ((SensorInfo) -> Void)?
@@ -104,8 +102,8 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     var onNeedVendorDeleteBondReconnect: (() -> Void)?
 
     /// Called when history readings have been fetched and need to be stored.
-    /// Parameters: array of (timestamp, valueMgDl, rawValueMgDl, sensorSerial)
-    var onHistoryReadings: (([(timestamp: Date, value: Float, rawValue: Float, sensorSerial: String)]) -> Void)?
+    /// Parameters: array of (timestamp, valueMgDl, rawValueMgDl, rawI1, rawI2, sensorGlucoseMgDl, sensorSerial)
+    var onHistoryReadings: (([(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)]) -> Void)?
 
     /// Called to look up a previously persisted sensor's info (for start date preservation).
     /// Returns the existing SensorInfo if the serial has been seen before, nil otherwise.
@@ -163,9 +161,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
     /// F002 read value (used as priming read before handshake in some flows)
     private var f002PrimingValue: Data?
-
-    /// F001 response data (stored for diagnostic dump)
-    private var f001ResponseData: Data?
 
     /// Whether we're waiting for the F002 priming read callback (to avoid confusing it with a handshake response)
     private var awaitingPrimingRead = false
@@ -478,7 +473,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         pendingNotificationCount = 0
         hasReceivedFirstDataFrame = false
         f002PrimingValue = nil
-        f001ResponseData = nil
         awaitingPrimingRead = false
         f001ChallengeSent = false
         vendorPairKey = nil
@@ -496,8 +490,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         gattConnectTime = nil
         batteryLevel = nil
         sensorState = .unknown
-        lastGlucoseFrame = nil
-        lastStatusFrame = nil
         framesReceived = 0
         dataFramesReceived = 0
         statusFramesReceived = 0
@@ -820,13 +812,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         dlog("[AIDEX] Waiting for F001 notification (PAIR key)...")
     }
 
-    // LEGACY REMOVED: sendNextHandshakeStep() — was the multi-plan F002 command
-    // sequencer (unbonded/bonded/legacy/postPairing plans). Vendor-native path
-    // uses notification-driven flow: F001 → PAIR key → BOND reads → session key.
-    //
-    // LEGACY REMOVED: handleF002HandshakeResponse() — was the F002 step advancement
-    // handler for the multi-plan state machine.
-
     /// Transition to waiting for F003/2AA7 data after vendor key exchange completes.
     ///
     /// Called after:
@@ -861,9 +846,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         // Periodic status log every 60 seconds (so user knows we're still connected)
         schedulePeriodicStatusLog(generation: gen, interval: 60.0)
     }
-
-    // LEGACY REMOVED: retryWithNextPlan() — was the plan fallback logic for the
-    // multi-plan F002 handshake. Vendor-native path doesn't use handshake plans.
 
     /// Attempt to trigger SMP bonding by accessing characteristics that require encryption.
     ///
@@ -912,24 +894,12 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             dlog("[AIDEX] SMP: Sent key formation command to F002: \(AiDexParser.hexString(keyCmd))")
         }
 
-        // Strategy 3: Try writing to 2AAC (CGM Specific Ops Control Point)
-        // REMOVED: Writing 0x1A (Start Session) to 2AAC may prematurely put the sensor
-        // into streaming mode, causing it to ignore handshake commands.
-        // Android does NOT write to 2AAC during the bonding/handshake phase.
-        // if let opsChar = char2AAC {
-        //     let startSession = Data([0x1A])
-        //     let writeType: CBCharacteristicWriteType = opsChar.properties.contains(.write) ? .withResponse : .withoutResponse
-        //     peripheral.writeValue(startSession, for: opsChar, type: writeType)
-        //     dlog("[AIDEX] SMP: Wrote Start Session (0x1A) to 2AAC to probe for auth")
-        // }
-
         dlog("[AIDEX] SMP bonding trigger attempts sent — waiting for CoreBluetooth to initiate pairing")
     }
 
     /// Called when CoreBluetooth reports that the peripheral's encryption state changed
     /// (usually after SMP bonding completes). This is our signal to retry CCCD writes
-    /// and restart the handshake with the bonded plan (B0/B1/94/A7/A6×5/A1×12).
-    /// The postPairing plan (FB/CA/96/97/B2) is DEAD CODE on Android — never called.
+    /// and restart the handshake with the bonded plan (B0/B1/94/A7/A6x5/A1x12).
     func handleBondingCompleted() {
         guard !pairingCompleted else {
             dlog("[AIDEX] handleBondingCompleted: already handled, ignoring duplicate")
@@ -1049,8 +1019,8 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         if data.count >= 17 {
             // Try AES-128-CFB decryption with vendor session key + SN-derived IV
             dlog("[AIDEX] F003 #\(framesReceived): Attempting vendor decrypt (sessionKey=\(vendorSessionKey != nil))")
-            if let glucoseMgDl = decryptF003Data(data) {
-                deliverGlucoseReading(glucoseMgDl: glucoseMgDl, source: "vendorKey")
+            if let result = decryptF003Data(data) {
+                deliverGlucoseReading(glucoseMgDl: result.glucoseMgDl, rawI1: result.i1, rawI2: result.i2, source: "vendorKey")
                 return
             }
 
@@ -1077,17 +1047,12 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     /// Deliver a glucose reading from any parse path (Layer A, vendor payload, etc.)
     ///
     /// F003 byte[6] is the factory-CALIBRATED glucose value (matches broadcast & official app).
-    /// This is the "auto" value. If we have a calibration delta from history data, we can
-    /// estimate the raw sensor reading:
-    ///   rawEstimate = auto + estimatedCalibrationDelta
-    /// where delta = brief_raw - raw_u8_auto (negative, since raw sensor > auto typically...
-    /// actually brief < raw_u8, so delta is negative, meaning rawEstimate < auto).
+    /// This is the "auto" value. rawI1/rawI2 are the electrochemical ADC channels extracted
+    /// from F003 bytes[8-9] and [10-11] (u16 LE / 100).
     ///
-    /// Wait — the delta is (brief - raw_u8) which is negative (e.g., -8.4).
-    /// brief = raw sensor reading, raw_u8 = auto/calibrated.
-    /// So: rawSensor = auto + delta = auto + (brief - raw_u8).
-    /// Example: rawSensor = 101 + (-8.4) = 92.6 — this is the brief-style raw sensor value.
-    private func deliverGlucoseReading(glucoseMgDl: Float, source: String) {
+    /// Android's selectVendorRawLane() uses i1 only: rawMgDl = i1 * 10.
+    /// We follow the same convention for rawValue (the chart-displayable raw).
+    private func deliverGlucoseReading(glucoseMgDl: Float, rawI1: Float, rawI2: Float, source: String) {
         dataFramesReceived += 1
 
         if !hasReceivedFirstDataFrame {
@@ -1101,39 +1066,57 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         lastDataFrameTime = Date()
         consecutiveErrors = 0
 
-        // F003 byte[6] IS the auto/calibrated value (matches broadcast & official app).
         let autoValue = glucoseMgDl
-        let rawEstimate: Float
-        if hasCalibrationDelta {
-            // delta = (brief_raw_sensor - raw_u8_auto), typically negative
-            // rawEstimate = auto + delta → gives the brief-style raw sensor reading
-            rawEstimate = max(20, autoValue + estimatedCalibrationDelta)
-            dlog("[AIDEX] Delivering glucose: auto=\(autoValue) rawEst=\(String(format: "%.1f", rawEstimate)) mg/dL (delta=\(String(format: "%+.1f", estimatedCalibrationDelta)), source=\(source), serial=\(sensorSerial))")
+
+        // Compute rawValue from i1, matching Android's selectVendorRawLane:
+        // raw = i1 * 10, capped at 500 mg/dL.
+        // If no i1 data, rawValue = 0 (meaning "no raw data for this reading").
+        let rawValue: Float
+        if rawI1 > 0, rawI1.isFinite {
+            rawValue = min(rawI1 * 10.0, 500.0)
         } else {
-            rawEstimate = autoValue
-            dlog("[AIDEX] Delivering glucose: \(autoValue) mg/dL (no calibration delta, source=\(source), serial=\(sensorSerial))")
+            rawValue = 0  // No i1 data — mark as unavailable
         }
-        // First param = value (auto/calibrated), second param = rawValue (raw sensor estimate)
-        onGlucoseReading?(autoValue, rawEstimate, 0, 0, sensorSerial)
+
+        // sensorGlucose = pre-calibration glucose estimate for live readings.
+        // For live F003 data we don't have the brief (pre-calibration) glucose directly.
+        // Use the estimated calibration delta from history if available:
+        //   sensorGlucose = autoValue + delta  (delta = brief - raw_u8, typically positive)
+        let sensorGlucose: Float
+        if hasCalibrationDelta {
+            sensorGlucose = autoValue + estimatedCalibrationDelta
+        } else {
+            sensorGlucose = 0  // No calibration delta available yet
+        }
+
+        dlog("[AIDEX] Delivering glucose: auto=\(autoValue) rawValue=\(String(format: "%.1f", rawValue)) i1=\(String(format: "%.2f", rawI1)) i2=\(String(format: "%.2f", rawI2)) sensorGlucose=\(String(format: "%.1f", sensorGlucose)) mg/dL (source=\(source), serial=\(sensorSerial))")
+
+        onGlucoseReading?(autoValue, rawValue, rawI1, rawI2, sensorGlucose, sensorSerial)
+    }
+
+    /// Result of vendor-decrypting an F003 data frame.
+    private struct F003DecryptResult {
+        let glucoseMgDl: Float
+        let i1: Float  // ADC channel 1 (u16 LE / 100)
+        let i2: Float  // ADC channel 2 (u16 LE / 100)
     }
 
     /// Decrypt an F003 data frame using the vendor session key + SN-derived IV.
     ///
-    /// Returns the glucose value in mg/dL if decryption succeeds, nil otherwise.
+    /// Returns the glucose value + i1/i2 raw channels if decryption succeeds, nil otherwise.
     ///
-    /// Vendor-decrypted F003 format:
+    /// Vendor-decrypted F003 format (17 bytes):
     ///   Byte[0]:    message type (0x01 = instant glucose, 0x04 = status/heartbeat)
     ///   Byte[1-2]:  flags/sub-type
     ///   Byte[3]:    counter/sequence
     ///   Byte[4-5]:  time offset in minutes from sensor start (little-endian)
-    ///   Byte[6]:    glucose mg/dL (single byte, 0-255 range)
-    ///   Byte[7]:    trend/flags
-    ///   Byte[8]:    quality indicator
-    ///   Byte[9-15]: additional sensor data
-    ///   Byte[16]:   additional data byte (NOT a CRC)
+    ///   Byte[6-7]:  packed glucose (LE, & 0x03FF = 10-bit glucose mg/dL)
+    ///   Byte[8-9]:  i1 raw ADC channel (u16 LE / 100)
+    ///   Byte[10-11]: i2 raw ADC channel (u16 LE / 100)
+    ///   Byte[12-16]: vc, calIndex, CRC etc.
     ///
     /// Verified against HCI trace (sensor 2222267V4E, 3 connections, 18 frames).
-    private func decryptF003Data(_ encryptedData: Data) -> Float? {
+    private func decryptF003Data(_ encryptedData: Data) -> F003DecryptResult? {
         guard let sessionKey = vendorSessionKey, let snIV = vendorSNDerivedIV else {
             dlog("[AIDEX-DEC] Cannot decrypt F003: no session key or SN-derived IV")
             return nil
@@ -1173,40 +1156,37 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         }
 
         // Type 0x01 = instant glucose reading (17 bytes expected)
-        guard decrypted.count >= 9 else {
-            dlog("[AIDEX-DEC] Vendor decrypt: too short (\(decrypted.count) bytes, need ≥9)")
+        guard decrypted.count >= 12 else {
+            dlog("[AIDEX-DEC] Vendor decrypt: too short (\(decrypted.count) bytes, need ≥12 for glucose+i1+i2)")
             return nil
         }
 
-        // Extract glucose from byte[6] (single byte, mg/dL)
-        let glucoseByte = decrypted[6]
-        let glucoseMgDl = Float(glucoseByte)
+        // Extract glucose from bytes[6-7] (packed 10-bit LE, & 0x03FF)
+        // Same as AiDexProtocol.parseDataFrame: glucosePacked = u16le([6..7]) & 0x03FF
+        let glucosePacked = UInt16(decrypted[6]) | (UInt16(decrypted[7]) << 8)
+        let glucose10bit = glucosePacked & 0x03FF
+        let glucoseMgDl = Float(glucose10bit)
 
-        // Extract trend from byte[7]
-        let trendByte = Int8(bitPattern: decrypted[7])
+        // Extract i1 from bytes[8-9] (u16 LE / 100)
+        let i1Raw = UInt16(decrypted[8]) | (UInt16(decrypted[9]) << 8)
+        let i1 = Float(i1Raw) / 100.0
+
+        // Extract i2 from bytes[10-11] (u16 LE / 100)
+        let i2Raw = UInt16(decrypted[10]) | (UInt16(decrypted[11]) << 8)
+        let i2 = Float(i2Raw) / 100.0
 
         // Extract time offset from bytes[4-5] (little-endian, minutes)
         let timeOffset = UInt16(decrypted[4]) | (UInt16(decrypted[5]) << 8)
 
-        // Extract quality from byte[8]
-        let quality = decrypted[8]
-
-        // Sanity check: glucose byte 0 means no data (sensor warming up, etc.)
-        if glucoseByte == 0 {
+        // Sanity check: glucose 0 means no data (sensor warming up, etc.)
+        if glucose10bit == 0 {
             dlog("[AIDEX-DEC] Vendor decrypt: glucose=0 (no data/warmup)")
         }
 
-        dlog("[AIDEX-DEC] >>> VENDOR SESSION KEY GLUCOSE: \(glucoseMgDl) mg/dL, trend=\(trendByte), timeOffset=\(timeOffset)min, quality=\(quality) <<<")
+        dlog("[AIDEX-DEC] >>> VENDOR SESSION KEY GLUCOSE: \(glucoseMgDl) mg/dL, i1=\(String(format: "%.2f", i1)), i2=\(String(format: "%.2f", i2)), timeOffset=\(timeOffset)min <<<")
 
-        return glucoseMgDl
+        return F003DecryptResult(glucoseMgDl: glucoseMgDl, i1: i1, i2: i2)
     }
-
-    // LEGACY REMOVED: dumpAllCandidateDecryptions() — was a brute-force IV candidate
-    // dump for the master-key decryption path. Vendor-native path uses session key only.
-
-    // LEGACY REMOVED: handleDecryptedGlucose() — was a wrapper for delivering glucose
-    // from AiDexDecryptResult. Glucose delivery is now inlined in handleF003Notification()
-    // via deliverGlucoseReading().
 
     private func handleF003DataFrame(_ data: Data) {
         dataFramesReceived += 1
@@ -1227,7 +1207,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             emitSensorInfo()
         }
 
-        lastGlucoseFrame = frame
         lastDataFrameTime = Date()
 
         if frame.isValid {
@@ -1235,11 +1214,14 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             logger.info("Glucose: \(frame.glucoseMgDl) mg/dL (raw: \(frame.rawGlucosePacked), i1: \(frame.i1), i2: \(frame.i2), op: 0x\(String(frame.opcode, radix: 16, uppercase: true)))")
 
             // Deliver to callback
+            // sensorGlucose = 0 here because this legacy path doesn't have calibration delta info.
+            // The vendor-native path uses deliverGlucoseReading() which computes sensorGlucose.
             onGlucoseReading?(
                 frame.glucoseMgDl,
                 Float(frame.rawGlucosePacked & AiDexFrame.glucoseMask),
                 frame.i1,
                 frame.i2,
+                0,  // sensorGlucose — not available in this code path
                 sensorSerial
             )
         } else {
@@ -1257,7 +1239,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
         guard let frame = AiDexParser.parseStatusFrame(data) else { return }
 
-        lastStatusFrame = frame
         logger.debug("F003 status frame: \(AiDexParser.hexString(data))")
 
         // Status frames appear between data frames — they confirm the connection is alive
@@ -1349,9 +1330,6 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
     private func handleF001Notification(_ data: Data) {
         dlog("[AIDEX] F001 notify (\(data.count) bytes): \(AiDexParser.hexString(data))")
-
-        // Store for diagnostic dump
-        f001ResponseData = data
 
         // --- Vendor-Native PAIR Key Extraction ---
         // If we wrote an SN-derived secret to F001 (vendorSNDerivedIV is set),
@@ -1641,9 +1619,14 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     private var historyNewest: UInt16?
 
     /// Stored brief and raw history entries.
-    /// Brief entries contain factory-calibrated glucose in mg/dL (converted from u16 LE centi-mmol/L).
-    private var briefHistoryEntries: [(offset: UInt16, calibratedMgDl: Float, quality: UInt8)] = []
-    private var rawHistoryEntries: [(offset: UInt16, glucose: UInt8, flags: UInt8)] = []
+    /// Brief (0x24 GET_HISTORIES): 5-byte entries with raw ADC data (i1/i2/vc).
+    ///   The wire format is NOT the same as the Android Kotlin parser sees — the Android native
+    ///   library (`libblecomm-lib.so`) converts 5-byte wire entries to 2-byte glucose+flags before
+    ///   passing to Kotlin. Our iOS code parses the wire format directly.
+    ///   sensorGlucose = i1 * 10, matching Android's selectVendorRawLane().
+    /// Raw (0x23 GET_HISTORIES_RAW): 2-byte entries, 10-bit packed mg/dL — factory-calibrated glucose
+    private var briefHistoryEntries: [(offset: UInt16, sensorGlucoseMgDl: Float, rawI1: Float, rawI2: Float)] = []
+    private var rawHistoryEntries: [(offset: UInt16, calibratedGlucoseMgDl: Float)] = []
 
     /// Pagination state for full history fetch.
     private var historyBriefFetchComplete: Bool = false
@@ -1804,10 +1787,10 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         sendGetHistoriesPage(startOffset: fetchStart)
     }
 
-    /// Fetch a page of brief/calibrated history.
+    /// Fetch a page of brief/sensor history.
     ///
     /// Command: `[0x24, offset_lo, offset_hi, CRC16_lo, CRC16_hi]`
-    /// Response: `[0x24, 0x01, startOffset_u16LE, ...5-byte entries..., CRC16_u16LE]`
+    /// Response: `[0x24, 0x01, startOffset_u16LE, ...2-byte entries..., CRC16_u16LE]`
     private func sendGetHistoriesPage(startOffset: UInt16) {
         let cmd = AiDexCRC16.makeCommandWithU16(AiDexF002Opcode.getHistories, param: startOffset)
         sendEncryptedF002Command(cmd, label: "GET_HISTORIES(\(startOffset))") { [weak self] response in
@@ -1828,12 +1811,17 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
     /// Parse GET_HISTORIES (0x24) response.
     ///
-    /// Format: `[0x24, 0x01, startOffset_u16LE, ...5-byte entries..., CRC16_u16LE]`
-    /// Entry: `[glucose_u8, flags, quality, b3, b4]`
-    ///   - byte[0]: glucose in mg/dL (u8, 0-255) — raw sensor reading
-    ///   - byte[1]: flags (0x01=normal, 0x88, 0x48 observed)
-    ///   - byte[2]: quality/confidence indicator
-    ///   - bytes[3-4]: sensor metadata (u16 LE, typically ~0x0D38)
+    /// Wire format: `[0x24, 0x01, startOffset_u16LE, ...5-byte entries..., CRC16_u16LE]`
+    /// Entry (5 bytes): `[i1_lo, i1_hi, i2_lo, i2_hi, vc]`
+    ///   - i1 = u16LE(i1_lo, i1_hi) / 100.0  — raw ADC channel 1
+    ///   - i2 = u16LE(i2_lo, i2_hi) / 100.0  — raw ADC channel 2
+    ///   - vc = u8(vc) / 100.0               — voltage/calibration
+    ///   - sensorGlucose = i1 * 10.0         — matching Android selectVendorRawLane()
+    ///   - isValid = !(i1_raw == 0 && i2_raw == 0 && vc_raw == 0)
+    ///
+    /// NOTE: The Android Kotlin parser uses 2-byte entries because the native C++ library
+    /// (`libblecomm-lib.so`) converts the 5-byte wire entries into 2-byte glucose+flags
+    /// before passing to Java. Our iOS code parses the wire format directly.
     private func handleHistoriesResponse(_ data: Data, startOffset: UInt16) {
         guard data.count >= 6 else {
             dlog("[AIDEX] GET_HISTORIES response too short: \(data.count) bytes")
@@ -1848,42 +1836,45 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             return
         }
 
+        // 5-byte entries: [i1_lo, i1_hi, i2_lo, i2_hi, vc]
         let entrySize = 5
         let entryCount = payloadSize / entrySize
         dlog("[AIDEX] GET_HISTORIES: respOffset=\(respOffset), entries=\(entryCount), payloadBytes=\(payloadSize)")
 
-        var skippedZeroBriefCount = 0
+        var skippedZeroCount = 0
         for i in 0..<entryCount {
             let base = 4 + i * entrySize
             guard base + entrySize <= data.count - 2 else { break }
-            // Byte[0] = glucose in mg/dL (u8), byte[1] = flags
-            let glucoseU8 = data[base]
-            let flags = data[base + 1]
-            let glucoseMgDl = Float(glucoseU8)
-            let quality = data[base + 2]
-            let b3 = data[base + 3]
-            let b4 = data[base + 4]
+
+            let i1Raw = UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
+            let i2Raw = UInt16(data[base + 2]) | (UInt16(data[base + 3]) << 8)
+            let vcRaw = data[base + 4]
             let entryOffset = respOffset + UInt16(i)
 
-            // Filter out glucose=0 entries — invalid/missing readings
-            if glucoseU8 == 0 {
-                skippedZeroBriefCount += 1
-                if skippedZeroBriefCount <= 3 {
-                    dlog("[AIDEX]   brief[\(entryOffset)]: SKIPPING glucose=0 (invalid), flags=0x\(String(flags, radix: 16))")
+            // Skip all-zero entries — invalid/warmup readings
+            if i1Raw == 0 && i2Raw == 0 && vcRaw == 0 {
+                skippedZeroCount += 1
+                if skippedZeroCount <= 3 {
+                    dlog("[AIDEX]   brief[\(entryOffset)]: SKIPPING zero entry (invalid/warmup)")
                 }
                 continue
             }
 
-            briefHistoryEntries.append((offset: entryOffset, calibratedMgDl: glucoseMgDl, quality: quality))
+            let i1 = Float(i1Raw) / 100.0
+            let i2 = Float(i2Raw) / 100.0
+            // sensorGlucose = i1 * 10, matching Android selectVendorRawLane()
+            let sensorGlucose = min(i1 * 10.0, 500.0)
+
+            briefHistoryEntries.append((offset: entryOffset, sensorGlucoseMgDl: sensorGlucose, rawI1: i1, rawI2: i2))
 
             if i < 5 || i == entryCount - 1 {
-                dlog("[AIDEX]   brief[\(entryOffset)]: \(glucoseU8) mg/dL, flags=0x\(String(flags, radix: 16)), quality=\(quality), b3=0x\(String(b3, radix: 16)), b4=0x\(String(b4, radix: 16))")
+                dlog("[AIDEX]   brief[\(entryOffset)]: i1=\(String(format: "%.2f", i1)) i2=\(String(format: "%.2f", i2)) vc=\(String(format: "%.2f", Float(vcRaw) / 100.0)) → sensorGlucose=\(String(format: "%.1f", sensorGlucose)) mg/dL")
             } else if i == 5 {
                 dlog("[AIDEX]   ... (\(entryCount - 6) more entries) ...")
             }
         }
-        if skippedZeroBriefCount > 0 {
-            dlog("[AIDEX] Skipped \(skippedZeroBriefCount) brief entries with glucose=0")
+        if skippedZeroCount > 0 {
+            dlog("[AIDEX] Skipped \(skippedZeroCount) brief entries with all-zero (invalid/warmup)")
         }
 
         dlog("[AIDEX] Total brief history entries: \(briefHistoryEntries.count)")
@@ -1908,7 +1899,13 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     /// Parse GET_HISTORIES_RAW (0x23) response.
     ///
     /// Format: `[0x23, 0x01, startOffset_u16LE, ...2-byte entries..., CRC16_u16LE]`
-    /// Entry: `[raw_glucose_u8, flags_u8]` (0x88=normal, 0x48=variant, 0x08=rare)
+    /// Entry (2 bytes): `[glucose_lo, flags]`
+    ///   - glucose = glucose_lo | ((flags & 0x03) << 8) — 10-bit packed, range 0-1023 mg/dL
+    ///   - flags bit 2: status, bits 3-4: quality
+    ///
+    /// Despite the name "RAW", this returns factory-CALIBRATED glucose (what the official app displays).
+    /// The Android app's `parseVendorRawHistoryPacked()` with 5-byte entries is for native lib
+    /// post-processing, NOT for wire protocol parsing.
     private func handleHistoriesRawResponse(_ data: Data, startOffset: UInt16) {
         guard data.count >= 6 else {
             dlog("[AIDEX] GET_HISTORIES_RAW response too short: \(data.count) bytes")
@@ -1922,6 +1919,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             return
         }
 
+        // 2-byte entries — identical format to brief (0x24) history
         let entrySize = 2
         let entryCount = payloadSize / entrySize
         dlog("[AIDEX] GET_HISTORIES_RAW: respOffset=\(respOffset), entries=\(entryCount), payloadBytes=\(payloadSize)")
@@ -1930,30 +1928,31 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         for i in 0..<entryCount {
             let base = 4 + i * entrySize
             guard base + entrySize <= data.count - 2 else { break }
-            let glucose = data[base]
+            let glucoseLo = data[base]
             let flags = data[base + 1]
+            let glucose10bit = UInt16(glucoseLo) | ((UInt16(flags) & 0x03) << 8)
+            let glucoseMgDl = Float(glucose10bit)
             let entryOffset = respOffset + UInt16(i)
 
-            // Filter out glucose=0 entries — these are invalid/missing readings
-            // that cause chart spikes to zero when displayed
-            if glucose == 0 {
+            // Filter out zero-glucose entries — invalid/missing readings
+            if glucose10bit == 0 {
                 skippedZeroCount += 1
                 if skippedZeroCount <= 3 {
-                    dlog("[AIDEX]   raw[\(entryOffset)]: SKIPPING glucose=0 (invalid), flags=0x\(String(flags, radix: 16))")
+                    dlog("[AIDEX]   raw[\(entryOffset)]: SKIPPING zero glucose (invalid)")
                 }
                 continue
             }
 
-            rawHistoryEntries.append((offset: entryOffset, glucose: glucose, flags: flags))
+            rawHistoryEntries.append((offset: entryOffset, calibratedGlucoseMgDl: glucoseMgDl))
 
             if i < 5 || i == entryCount - 1 {
-                dlog("[AIDEX]   raw[\(entryOffset)]: glucose=\(glucose) mg/dL, flags=0x\(String(flags, radix: 16))")
+                dlog("[AIDEX]   raw[\(entryOffset)]: glucose=\(glucoseMgDl) mg/dL (0x\(String(glucoseLo, radix: 16)) flags=0x\(String(flags, radix: 16)))")
             } else if i == 5 {
                 dlog("[AIDEX]   ... (\(entryCount - 6) more entries) ...")
             }
         }
         if skippedZeroCount > 0 {
-            dlog("[AIDEX] Filtered out \(skippedZeroCount) raw history entries with glucose=0")
+            dlog("[AIDEX] Filtered out \(skippedZeroCount) raw history entries (zero glucose)")
         }
 
         dlog("[AIDEX] Total raw history entries: \(rawHistoryEntries.count)")
@@ -1972,45 +1971,47 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             // Log comparison between brief and raw if we have both
             logBriefRawComparison()
 
-            // Merge brief (calibrated) + raw and route to repository
+            // Merge brief (sensor glucose) + raw (calibrated) and route to repository
             routeMergedHistoryToRepository()
         }
     }
 
-    /// Log comparison between brief (calibrated) and raw history for diagnostic purposes.
+    /// Log comparison between brief (sensor pre-cal glucose) and raw (calibrated glucose) history for diagnostics.
+    /// Brief (0x24) = 5-byte ADC entries, sensorGlucose = i1 * 10
+    /// Raw (0x23) = factory-calibrated glucose (what official app shows)
+    /// Delta = raw(calibrated) - brief(i1*10) (calibration offset applied by factory algorithm)
     private func logBriefRawComparison() {
         guard !briefHistoryEntries.isEmpty, !rawHistoryEntries.isEmpty else { return }
 
-        let briefDict = Dictionary(briefHistoryEntries.map { ($0.offset, $0.calibratedMgDl) }, uniquingKeysWith: { first, _ in first })
+        let briefDict = Dictionary(briefHistoryEntries.map { ($0.offset, (glucose: $0.sensorGlucoseMgDl, i1: $0.rawI1, i2: $0.rawI2)) }, uniquingKeysWith: { first, _ in first })
+        let rawDict = Dictionary(rawHistoryEntries.map { ($0.offset, $0.calibratedGlucoseMgDl) }, uniquingKeysWith: { first, _ in first })
         var diffCount = 0
         for raw in rawHistoryEntries.suffix(5) {
-            if let briefMgDl = briefDict[raw.offset] {
-                let rawMgDl = Float(raw.glucose)
-                let delta = briefMgDl - rawMgDl
-                if abs(delta) > 0.5 {
-                    diffCount += 1
-                    dlog("[AIDEX]   offset \(raw.offset): brief=\(String(format: "%.1f", briefMgDl)) vs raw=\(rawMgDl) (calibration delta: \(String(format: "%+.1f", delta)))")
-                }
+            if let brief = briefDict[raw.offset] {
+                let rawMgDl = raw.calibratedGlucoseMgDl
+                let delta = rawMgDl - brief.glucose
+                diffCount += 1
+                dlog("[AIDEX]   offset \(raw.offset): raw(calibrated)=\(String(format: "%.1f", rawMgDl)) vs brief(i1*10)=\(String(format: "%.1f", brief.glucose)) (delta: \(String(format: "%+.1f", delta))) [i1=\(String(format: "%.2f", brief.i1)) i2=\(String(format: "%.2f", brief.i2))]")
             }
         }
         if diffCount > 0 {
-            dlog("[AIDEX] Found \(diffCount) offsets where brief != raw (calibration applied)")
+            dlog("[AIDEX] Compared \(diffCount) offsets: raw(calibrated) vs brief(i1*10) — delta is factory calibration offset")
         }
     }
 
-    /// Merge brief (calibrated) and raw history entries by offset, then route to repository.
+    /// Merge brief (sensor glucose) and raw (calibrated glucose) history entries by offset, then route to repository.
     ///
-    /// IMPORTANT: The protocol naming is counterintuitive:
-    ///   - GET_HISTORIES_RAW (0x23) u8 values = the factory-CALIBRATED glucose (matches broadcast & official app)
-    ///   - GET_HISTORIES (0x24) u8 values = the RAW sensor reading (before factory calibration)
+    /// Data mapping:
+    ///   - Brief history (GET_HISTORIES 0x24): 5-byte wire entries (i1/i2/vc ADC data)
+    ///     → sensorGlucose = i1 * 10, rawI1 = i1, rawI2 = i2
+    ///   - Raw history (GET_HISTORIES_RAW 0x23): 2-byte entries, 10-bit packed mg/dL → factory-calibrated glucose
     ///
-    /// For each offset:
-    ///   - If both exist: value = raw_u8 (auto/calibrated), rawValue = brief (raw sensor reading)
-    ///   - If only raw_u8 exists: value = raw_u8, rawValue = raw_u8
-    ///   - If only brief exists: value = brief, rawValue = brief
-    ///
-    /// Each entry has an offset in minutes from sensor activation. We compute:
-    ///   timestamp = sensorActivationDate + (offset * 60) seconds
+    /// Stored fields:
+    ///   - value (Auto/green line): calibrated glucose from raw history (0x23) — primary display value
+    ///   - sensorGlucose (Sensor/blue line): i1*10 from brief history (0x24)
+    ///   - rawValue (Raw/orange line): same as sensorGlucose for history (i1*10)
+    ///   - rawI1: i1 from brief history (ADC channel 1)
+    ///   - rawI2: i2 from brief history (ADC channel 2)
     private func routeMergedHistoryToRepository() {
         guard let activationDate = sensorActivationDate else {
             dlog("[AIDEX] Cannot route history: no activation date available yet")
@@ -2020,10 +2021,10 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         let serial = sensorSerial
 
         // Build lookup dictionaries
-        // briefDict: raw sensor readings (despite the protocol name "histories") — u8 mg/dL
-        // rawDict: factory-calibrated values (despite the protocol name "histories_raw") — u8 mg/dL
-        let briefDict = Dictionary(briefHistoryEntries.map { ($0.offset, $0.calibratedMgDl) }, uniquingKeysWith: { first, _ in first })
-        let rawDict = Dictionary(rawHistoryEntries.map { ($0.offset, Float($0.glucose)) }, uniquingKeysWith: { first, _ in first })
+        // briefDict: i1*10 sensor glucose + raw ADC data from GET_HISTORIES (0x24)
+        // rawDict: factory-calibrated glucose from GET_HISTORIES_RAW (0x23)
+        let briefDict = Dictionary(briefHistoryEntries.map { ($0.offset, (glucose: $0.sensorGlucoseMgDl, i1: $0.rawI1, i2: $0.rawI2)) }, uniquingKeysWith: { first, _ in first })
+        let rawDict = Dictionary(rawHistoryEntries.map { ($0.offset, $0.calibratedGlucoseMgDl) }, uniquingKeysWith: { first, _ in first })
 
         // Collect all unique offsets from both sources
         var allOffsets = Set(briefDict.keys)
@@ -2034,37 +2035,26 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             return
         }
 
-        var readings: [(timestamp: Date, value: Float, rawValue: Float, sensorSerial: String)] = []
+        var readings: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
 
         for offset in allOffsets.sorted() {
-            let briefValue = briefDict[offset]   // Raw sensor reading (confusing protocol name)
-            let rawHistValue = rawDict[offset]    // Factory-calibrated value (confusing protocol name)
+            let calibrated = rawDict[offset] ?? 0              // Factory-calibrated (0x23) — Auto/green
+            let brief = briefDict[offset]
+            let sensorGlucose = brief?.glucose ?? 0            // i1*10 (0x24) — Sensor/blue
+            let i1 = brief?.i1 ?? 0                            // ADC channel 1
+            let i2 = brief?.i2 ?? 0                            // ADC channel 2
 
-            // value = auto/calibrated (from raw_u8 history = what sensor broadcasts)
-            // rawValue = raw sensor reading (from brief history u8 mg/dL)
-            let autoValue: Float
-            let rawSensorValue: Float
-
-            if let b = briefValue, let r = rawHistValue {
-                autoValue = r        // raw_u8 = calibrated/auto (matches broadcast)
-                rawSensorValue = b   // brief = raw sensor reading
-            } else if let r = rawHistValue {
-                autoValue = r        // Only have calibrated
-                rawSensorValue = r
-            } else if let b = briefValue {
-                autoValue = b        // Only have raw sensor, use as both
-                rawSensorValue = b
-            } else {
-                continue  // Should not happen
-            }
-
-            guard autoValue > 0 || rawSensorValue > 0 else { continue }  // Skip zero/invalid readings
+            // Skip offsets with no data at all
+            guard calibrated > 0 || sensorGlucose > 0 else { continue }
 
             let timestamp = activationDate.addingTimeInterval(TimeInterval(offset) * 60.0)
             readings.append((
                 timestamp: timestamp,
-                value: autoValue,
-                rawValue: rawSensorValue,
+                value: calibrated,                // 0 if raw history missing — no fallback
+                rawValue: sensorGlucose,          // i1*10 (closest to "raw" for history)
+                rawI1: i1,                        // ADC channel 1 from brief (0x24)
+                rawI2: i2,                        // ADC channel 2 from brief (0x24)
+                sensorGlucose: sensorGlucose,
                 sensorSerial: serial
             ))
         }
@@ -2086,26 +2076,27 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         let mergedCount = readings.count
         let firstOffset = allOffsets.min() ?? 0
         let lastOffset = allOffsets.max() ?? 0
-        dlog("[AIDEX] Routing \(mergedCount) merged history readings to repository (brief=\(briefCount), raw=\(rawCount), offsets \(firstOffset)...\(lastOffset))")
+        let sensorWithData = readings.filter { $0.sensorGlucose > 0 }.count
+        dlog("[AIDEX] Routing \(mergedCount) merged history readings to repository (brief=\(briefCount), raw=\(rawCount), sensorWithData=\(sensorWithData), offsets \(firstOffset)...\(lastOffset))")
 
         // Compute calibration delta from the most recent entries where both brief and raw exist.
-        // Use the last N entries (up to 10) to get a stable average.
-        computeCalibrationDelta(briefDict: briefDict, rawDict: rawDict, allOffsets: allOffsets)
+        let briefGlucoseDict = Dictionary(briefHistoryEntries.map { ($0.offset, $0.sensorGlucoseMgDl) }, uniquingKeysWith: { first, _ in first })
+        computeCalibrationDelta(briefDict: briefGlucoseDict, rawDict: rawDict, allOffsets: allOffsets)
 
         onHistoryReadings?(readings)
     }
 
     /// Compute the estimated factory calibration delta from recent history data.
     ///
-    /// The delta is `brief - raw_u8`, where:
-    ///   - brief (GET_HISTORIES, u8 mg/dL) = raw sensor reading
-    ///   - raw_u8 (GET_HISTORIES_RAW, u8 mg/dL) = factory-calibrated value (= broadcast = official app)
+    /// The delta is `brief - raw`, where:
+    ///   - brief (GET_HISTORIES 0x24, 10-bit packed mg/dL) = pre-calibration sensor glucose
+    ///   - raw (GET_HISTORIES_RAW 0x23, 10-bit packed mg/dL) = factory-calibrated glucose (what official app shows)
     ///
-    /// The delta is typically negative (e.g., -8.4) because the raw sensor reading
-    /// is lower than the calibrated display value.
+    /// The delta is typically negative (e.g., -5.0) because the pre-cal sensor value
+    /// is lower than the factory-calibrated value.
     ///
-    /// This delta is used to estimate the raw sensor reading from live F003 data:
-    ///   rawEstimate = F003_byte6 + delta
+    /// This delta is used to estimate the sensor (pre-cal) glucose from live F003 data:
+    ///   sensorGlucose = F003_glucose + delta
     private func computeCalibrationDelta(
         briefDict: [UInt16: Float],
         rawDict: [UInt16: Float],
@@ -2191,7 +2182,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             }
 
             lastDataFrameTime = Date()
-            onGlucoseReading?(glucoseMgDl, glucoseMgDl, 0, 0, sensorSerial)
+            onGlucoseReading?(glucoseMgDl, glucoseMgDl, 0, 0, 0, sensorSerial)
         } else {
             dlog("[AIDEX] 2AA7: glucose \(glucoseMgDl) mg/dL out of valid range (20-600)")
         }
@@ -2575,17 +2566,6 @@ extension AiDexSensorManager: CBPeripheralDelegate {
             peripheral.readValue(for: propChar)
             dlog("[AIDEX] SMP: Reading proprietary char F7BF3564 to trigger bonding")
         }
-
-        // Try writing to 2AAC (CGM Specific Ops) — may require auth
-        // REMOVED: Writing 0x1A (Start Session) to 2AAC may prematurely put the sensor
-        // into streaming mode, causing it to ignore handshake commands.
-        // Android does NOT write to 2AAC during the bonding/handshake phase.
-        // if let opsChar = char2AAC {
-        //     let startSession = Data([0x1A])
-        //     let writeType: CBCharacteristicWriteType = opsChar.properties.contains(.write) ? .withResponse : .withoutResponse
-        //     peripheral.writeValue(startSession, for: opsChar, type: writeType)
-        //     dlog("[AIDEX] SMP: Wrote Start Session (0x1A) to 2AAC")
-        // }
 
         // FAST POLLING: Check pairingState every 0.5s.
         // In testing, pairPeer takes ~2s to activate the bond (pairingState 0 → 1).
@@ -2972,137 +2952,6 @@ extension AiDexSensorManager: CBPeripheralDelegate {
             }
         }
     }
-
-    /// Try pairing via IOBluetoothDevice using the BDAddress from CBPeripheral
-    private func attemptIOBluetoothPairingViaBDAddress(peripheral: CBPeripheral) {
-        // Get BDAddress from CBPeripheral
-        let bdAddrSel = NSSelectorFromString("BDAddress")
-        guard peripheral.responds(to: bdAddrSel),
-              let addrObj = peripheral.perform(bdAddrSel)?.takeUnretainedValue() else {
-            dlog("[AIDEX-PAIR] IOBluetooth: Cannot get BDAddress from peripheral")
-            return
-        }
-
-        // Try to use it as a string for IOBluetoothDevice
-        guard let iobtDeviceClass = NSClassFromString("IOBluetoothDevice") as? NSObject.Type else {
-            dlog("[AIDEX-PAIR] IOBluetooth: IOBluetoothDevice class not found")
-            return
-        }
-
-        // IOBluetoothDevice has deviceWithAddressString: class method
-        let devWithAddrSel = NSSelectorFromString("deviceWithAddressString:")
-
-        // Convert BDAddress to string format
-        var addrString: String?
-        if let addrData = addrObj as? Data {
-            addrString = addrData.map { String(format: "%02X", $0) }.joined(separator: "-")
-        } else if let addrStr = addrObj as? String {
-            addrString = addrStr
-        } else {
-            // Try description as fallback
-            addrString = (addrObj as AnyObject).description
-            dlog("[AIDEX-PAIR] IOBluetooth: BDAddress is \(type(of: addrObj)), trying description: \(addrString ?? "nil")")
-        }
-
-        guard let addr = addrString else {
-            dlog("[AIDEX-PAIR] IOBluetooth: Could not convert BDAddress to string")
-            return
-        }
-
-        dlog("[AIDEX-PAIR] IOBluetooth: Trying deviceWithAddressString: \(addr)")
-
-        if iobtDeviceClass.responds(to: devWithAddrSel) {
-            if let device = iobtDeviceClass.perform(devWithAddrSel, with: addr)?.takeUnretainedValue() {
-                dlog("[AIDEX-PAIR] IOBluetooth: Got IOBluetoothDevice: \(device)")
-
-                // Try requestConnection
-                let reqConnSel = NSSelectorFromString("requestConnection")
-                if device.responds(to: reqConnSel) {
-                    dlog("[AIDEX-PAIR] IOBluetooth: Calling requestConnection")
-                    device.perform(reqConnSel)
-                }
-
-                // IOBluetoothDevicePair
-                if let pairClass = NSClassFromString("IOBluetoothDevicePair") as? NSObject.Type {
-                    let pairWithDevSel = NSSelectorFromString("pairWithDevice:")
-                    if pairClass.responds(to: pairWithDevSel) {
-                        if let pairController = pairClass.perform(pairWithDevSel, with: device)?.takeUnretainedValue() {
-                            dlog("[AIDEX-PAIR] IOBluetooth: Got IOBluetoothDevicePair controller")
-                            let startSel = NSSelectorFromString("start")
-                            if pairController.responds(to: startSel) {
-                                dlog("[AIDEX-PAIR] IOBluetooth: Calling start on pair controller")
-                                pairController.perform(startSel)
-                            }
-                        }
-                    }
-                }
-            } else {
-                dlog("[AIDEX-PAIR] IOBluetooth: deviceWithAddressString returned nil for \(addr)")
-            }
-        } else {
-            dlog("[AIDEX-PAIR] IOBluetooth: IOBluetoothDevice does NOT respond to deviceWithAddressString:")
-        }
-    }
-
-    /// Dump ObjC methods of an object for debugging private APIs.
-    /// Walks the full class hierarchy and filters for pairing/bonding/security-related methods.
-    /// Also dumps ALL methods of the leaf class (for discovery).
-    private func dumpObjCMethods(of obj: AnyObject) {
-        let leafClass: AnyClass = type(of: obj)
-        let keywords = ["pair", "bond", "encrypt", "secur", "auth", "smp", "key", "link"]
-
-        // Dump ALL methods of the leaf class
-        var methodCount: UInt32 = 0
-        if let methods = class_copyMethodList(leafClass, &methodCount) {
-            dlog("[AIDEX-PAIR] Instance methods of \(leafClass) (\(methodCount) total):")
-            for i in 0..<Int(methodCount) {
-                let sel = method_getName(methods[i])
-                dlog("[AIDEX-PAIR]   \(NSStringFromSelector(sel))")
-            }
-            free(methods)
-        }
-
-        // Dump class methods of the leaf class
-        if let metaClass = object_getClass(leafClass) {
-            var classMethodCount: UInt32 = 0
-            if let classMethods = class_copyMethodList(metaClass, &classMethodCount), classMethodCount > 0 {
-                dlog("[AIDEX-PAIR] Class methods of \(leafClass) (\(classMethodCount) total):")
-                for i in 0..<Int(classMethodCount) {
-                    let sel = method_getName(classMethods[i])
-                    dlog("[AIDEX-PAIR]   +\(NSStringFromSelector(sel))")
-                }
-                free(classMethods)
-            }
-        }
-
-        // Walk superclasses, log only pairing/security-related methods
-        var currentClass: AnyClass? = class_getSuperclass(leafClass)
-        while let cls = currentClass {
-            let className = NSStringFromClass(cls)
-            // Stop at NSObject
-            if className == "NSObject" { break }
-
-            var superMethodCount: UInt32 = 0
-            if let methods = class_copyMethodList(cls, &superMethodCount) {
-                var relevant: [String] = []
-                for i in 0..<Int(superMethodCount) {
-                    let sel = method_getName(methods[i])
-                    let name = NSStringFromSelector(sel).lowercased()
-                    if keywords.contains(where: { name.contains($0) }) {
-                        relevant.append(NSStringFromSelector(sel))
-                    }
-                }
-                free(methods)
-                if !relevant.isEmpty {
-                    dlog("[AIDEX-PAIR] Relevant methods in \(className) (\(relevant.count)):")
-                    for m in relevant {
-                        dlog("[AIDEX-PAIR]   \(m)")
-                    }
-                }
-            }
-            currentClass = class_getSuperclass(cls)
-        }
-    }
     #endif
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -3202,31 +3051,5 @@ extension AiDexSensorManager: CBPeripheralDelegate {
         if error == nil {
             logger.debug("RSSI: \(RSSI.intValue)")
         }
-    }
-}
-
-// MARK: - Diagnostic Info
-
-extension AiDexSensorManager {
-    /// Returns a diagnostic summary for debugging
-    var diagnosticSummary: String {
-        var lines: [String] = []
-        lines.append("AiDex Sensor Manager Status")
-        lines.append("  Phase: \(phase)")
-        lines.append("  Serial: \(sensorSerial)")
-        lines.append("  Sensor State: \(sensorState)")
-        lines.append("  Battery: \(batteryLevel.map { "\($0)%" } ?? "Unknown")")
-        lines.append("  Frames: \(framesReceived) total (\(dataFramesReceived) data, \(statusFramesReceived) status)")
-        lines.append("  Characteristics: F001=\(charF001 != nil) F002=\(charF002 != nil) F003=\(charF003 != nil) F005=\(charF005 != nil) 2AA7=\(char2AA7 != nil) FF31=\(charFF31 != nil) FF32=\(charFF32 != nil)")
-        lines.append("  Notifications: \(notificationsEnabled.map(\.uuidString).sorted().joined(separator: ", "))")
-        lines.append("  Vendor crypto: pairKey=\(vendorPairKey != nil), sessionKey=\(vendorSessionKey != nil), bondDecrypted=\(vendorBondDecrypted), deleteBondDone=\(vendorDeleteBondCompleted), f003CRCFails=\(vendorF003CRCFailCount)")
-        if let lastFrame = lastGlucoseFrame {
-            lines.append("  Last glucose: \(lastFrame.glucoseMgDl) mg/dL (opcode: 0x\(String(lastFrame.opcode, radix: 16, uppercase: true)))")
-        }
-        if let connTime = connectionStartTime {
-            let elapsed = Date().timeIntervalSince(connTime)
-            lines.append("  Connected for: \(Int(elapsed))s")
-        }
-        return lines.joined(separator: "\n")
     }
 }

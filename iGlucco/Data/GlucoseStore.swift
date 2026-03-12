@@ -15,15 +15,22 @@ final class PersistedGlucoseReading {
     var timestamp: Date
     var sensorSerial: String
     var value: Float          // Calibrated/auto glucose (mg/dL)
-    var rawValue: Float       // Raw sensor value (mg/dL)
+    var rawValue: Float       // Raw sensor value (mg/dL) — i1 * 10 for AiDex, matching Android selectVendorRawLane
+    var rawI1: Float          // Raw ADC channel 1 (engineering units, from protocol /100)
+    var rawI2: Float          // Raw ADC channel 2 (engineering units, from protocol /100)
+    var sensorGlucose: Float  // Pre-calibration glucose (mg/dL) from brief history (GET_HISTORIES 0x24). 0 = not available.
     var rate: Float?          // Rate of change
 
-    init(timestamp: Date, sensorSerial: String, value: Float, rawValue: Float, rate: Float? = nil) {
+    init(timestamp: Date, sensorSerial: String, value: Float, rawValue: Float,
+         rate: Float? = nil, rawI1: Float = 0, rawI2: Float = 0, sensorGlucose: Float = 0) {
         self.compositeKey = "\(Int(timestamp.timeIntervalSince1970 * 1000))_\(sensorSerial)"
         self.timestamp = timestamp
         self.sensorSerial = sensorSerial
         self.value = value
         self.rawValue = rawValue
+        self.rawI1 = rawI1
+        self.rawI2 = rawI2
+        self.sensorGlucose = sensorGlucose
         self.rate = rate
     }
 
@@ -34,7 +41,10 @@ final class PersistedGlucoseReading {
             rawValue: unit.convert(rawValue),
             timestamp: timestamp,
             rate: rate.map { unit == .mmolL ? $0 / GlucoseUnit.conversionFactor : $0 },
-            sensorSerial: sensorSerial
+            sensorSerial: sensorSerial,
+            rawI1: rawI1,
+            rawI2: rawI2,
+            sensorGlucose: unit.convert(sensorGlucose)
         )
     }
 }

@@ -31,16 +31,10 @@ struct AiDexGlucoseFrame {
 
     /// Whether this is a valid glucose reading (not sentinel, in range)
     let isValid: Bool
-
-    /// The full raw frame bytes for logging/debugging
-    let rawBytes: Data
 }
 
 /// Result of parsing a 5-byte F003 status/keepalive frame
 struct AiDexStatusFrame {
-    /// Full 5-byte frame content
-    let rawBytes: Data
-
     /// First byte — likely an opcode or status indicator
     let header: UInt8
 }
@@ -164,8 +158,7 @@ enum AiDexParser {
             i1: i1,
             i2: i2,
             crc16: crc16,
-            isValid: isValid,
-            rawBytes: data
+            isValid: isValid
         )
     }
 
@@ -230,7 +223,6 @@ enum AiDexParser {
         }
 
         return AiDexStatusFrame(
-            rawBytes: data,
             header: data[0]
         )
     }

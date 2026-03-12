@@ -11,7 +11,10 @@ import Foundation
 struct GlucosePoint: Identifiable, Equatable, Hashable {
     let id: UUID
     let value: Float          // Calibrated/auto glucose value in display unit
-    let rawValue: Float       // Raw sensor value in display unit
+    let rawValue: Float       // Raw sensor value in display unit (i1 * 10, matching Android selectVendorRawLane)
+    let rawI1: Float          // Raw ADC channel 1 (engineering units, /100 from protocol)
+    let rawI2: Float          // Raw ADC channel 2 (engineering units, /100 from protocol)
+    let sensorGlucose: Float  // Pre-calibration glucose in display unit (brief history value). 0 = not available.
     let timestamp: Date       // When the reading was taken
     let rate: Float?          // Rate of change (mg/dL per minute or mmol/L per minute)
     let sensorSerial: String  // Which sensor produced this reading
@@ -22,10 +25,15 @@ struct GlucosePoint: Identifiable, Equatable, Hashable {
         return formatter.string(from: timestamp)
     }
 
-    init(value: Float, rawValue: Float, timestamp: Date, rate: Float? = nil, sensorSerial: String = "") {
+    init(value: Float, rawValue: Float, timestamp: Date, rate: Float? = nil,
+         sensorSerial: String = "", rawI1: Float = 0, rawI2: Float = 0,
+         sensorGlucose: Float = 0) {
         self.id = UUID()
         self.value = value
         self.rawValue = rawValue
+        self.rawI1 = rawI1
+        self.rawI2 = rawI2
+        self.sensorGlucose = sensorGlucose
         self.timestamp = timestamp
         self.rate = rate
         self.sensorSerial = sensorSerial
@@ -155,8 +163,8 @@ struct DisplayValues {
 /// Replaces the old ViewMode enum (Auto/Raw/Auto+Raw/Raw+Auto).
 ///
 /// - Auto (green): Calibrated/factory-adjusted glucose (`point.value`)
-/// - Raw (red/orange): Raw sensor electrode reading (`point.rawValue`), only where it differs from auto
-/// - Delta (blue, dashed): Calibration offset = auto - raw, only where raw differs from auto
+/// - Raw (orange): Raw electrode reading (`point.rawValue` = i1*10), live F003 data only (no history i1)
+/// - Sensor (blue): Pre-calibration sensor glucose (`point.sensorGlucose`), from brief history / estimated for live
 
 // MARK: - Time Range
 
