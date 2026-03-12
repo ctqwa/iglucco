@@ -86,6 +86,7 @@ struct iGluccoApp: App {
         repo.migrateHistoryFormatV5IfNeeded()
         repo.migrateHistoryFormatV6IfNeeded()
         repo.migrateHistoryFormatV7IfNeeded()
+        repo.migrateHistoryFormatV8IfNeeded()
     }
 
     // MARK: - Body

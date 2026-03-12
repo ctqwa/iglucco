@@ -765,4 +765,36 @@ final class GlucoseRepository: ObservableObject {
 
         defaults.set(true, forKey: migrationKey)
     }
+
+    /// Migration v8: Purge readings where sensorGlucose was stored as i1×10 (same as rawValue).
+    /// Now sensorGlucose uses i1×18.0182 (treating i1 as mmol/L → mg/dL) to produce distinct pre-calibration values.
+    func migrateHistoryFormatV8IfNeeded() {
+        let migrationKey = "aidex_history_format_v8_sensor_glucose_18x"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let readingCount: Int
+        do {
+            let descriptor = FetchDescriptor<PersistedGlucoseReading>()
+            readingCount = try modelContext.fetchCount(descriptor)
+        } catch {
+            readingCount = -1
+        }
+
+        if readingCount > 0 {
+            try? modelContext.delete(model: PersistedGlucoseReading.self)
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("aidex_last_history_offset_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] Migration v8: deleted \(readingCount) readings with sensorGlucose=i1×10 (now i1×18.0182). History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
 }

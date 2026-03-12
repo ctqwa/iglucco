@@ -18,7 +18,7 @@ final class PersistedGlucoseReading {
     var rawValue: Float       // Raw sensor value (mg/dL) — i1 * 10 for AiDex, matching Android selectVendorRawLane
     var rawI1: Float          // Raw ADC channel 1 (engineering units, from protocol /100)
     var rawI2: Float          // Raw ADC channel 2 (engineering units, from protocol /100)
-    var sensorGlucose: Float  // Pre-calibration glucose (mg/dL) from brief history (GET_HISTORIES 0x24). 0 = not available.
+    var sensorGlucose: Float  // Pre-calibration glucose (mg/dL) from brief history. i1 × 18.0182 for history, autoValue + delta for live. 0 = not available.
     var rate: Float?          // Rate of change
 
     init(timestamp: Date, sensorSerial: String, value: Float, rawValue: Float,

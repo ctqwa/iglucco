@@ -1081,7 +1081,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         // sensorGlucose = pre-calibration glucose estimate for live readings.
         // For live F003 data we don't have the brief (pre-calibration) glucose directly.
         // Use the estimated calibration delta from history if available:
-        //   sensorGlucose = autoValue + delta  (delta = brief - raw_u8, typically positive)
+        //   sensorGlucose = autoValue + delta  (delta = brief(i1×18) - raw(calibrated), typically small negative)
         let sensorGlucose: Float
         if hasCalibrationDelta {
             sensorGlucose = autoValue + estimatedCalibrationDelta
@@ -1862,13 +1862,15 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
             let i1 = Float(i1Raw) / 100.0
             let i2 = Float(i2Raw) / 100.0
-            // sensorGlucose = i1 * 10, matching Android selectVendorRawLane()
-            let sensorGlucose = min(i1 * 10.0, 500.0)
+            // sensorGlucose = i1 * 18.0182 (treating i1 as mmol/L, converting to mg/dL).
+            // This gives pre-calibration values close to but distinct from factory-calibrated auto values.
+            // Note: rawValue uses i1 * 10 (matching Android's selectVendorRawLane), computed in routeMergedHistoryToRepository.
+            let sensorGlucose = min(i1 * 18.0182, 500.0)
 
             briefHistoryEntries.append((offset: entryOffset, sensorGlucoseMgDl: sensorGlucose, rawI1: i1, rawI2: i2))
 
             if i < 5 || i == entryCount - 1 {
-                dlog("[AIDEX]   brief[\(entryOffset)]: i1=\(String(format: "%.2f", i1)) i2=\(String(format: "%.2f", i2)) vc=\(String(format: "%.2f", Float(vcRaw) / 100.0)) → sensorGlucose=\(String(format: "%.1f", sensorGlucose)) mg/dL")
+                dlog("[AIDEX]   brief[\(entryOffset)]: i1=\(String(format: "%.2f", i1)) i2=\(String(format: "%.2f", i2)) vc=\(String(format: "%.2f", Float(vcRaw) / 100.0)) → sensorGlucose=\(String(format: "%.1f", sensorGlucose)) mg/dL (i1×18), raw=\(String(format: "%.1f", i1 * 10.0)) mg/dL (i1×10)")
             } else if i == 5 {
                 dlog("[AIDEX]   ... (\(entryCount - 6) more entries) ...")
             }
@@ -1977,9 +1979,9 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     }
 
     /// Log comparison between brief (sensor pre-cal glucose) and raw (calibrated glucose) history for diagnostics.
-    /// Brief (0x24) = 5-byte ADC entries, sensorGlucose = i1 * 10
+    /// Brief (0x24) = 5-byte ADC entries, sensorGlucose = i1 * 18.0182 (treating i1 as mmol/L → mg/dL)
     /// Raw (0x23) = factory-calibrated glucose (what official app shows)
-    /// Delta = raw(calibrated) - brief(i1*10) (calibration offset applied by factory algorithm)
+    /// Delta = brief(i1×18) - raw(calibrated) — typically small and negative (e.g., -4 mg/dL)
     private func logBriefRawComparison() {
         guard !briefHistoryEntries.isEmpty, !rawHistoryEntries.isEmpty else { return }
 
@@ -2003,13 +2005,14 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     ///
     /// Data mapping:
     ///   - Brief history (GET_HISTORIES 0x24): 5-byte wire entries (i1/i2/vc ADC data)
-    ///     → sensorGlucose = i1 * 10, rawI1 = i1, rawI2 = i2
+    ///     → sensorGlucose = i1 × 18.0182 (pre-cal estimate, treating i1 as mmol/L)
+    ///     → rawValue = i1 × 10 (matching Android selectVendorRawLane)
     ///   - Raw history (GET_HISTORIES_RAW 0x23): 2-byte entries, 10-bit packed mg/dL → factory-calibrated glucose
     ///
     /// Stored fields:
     ///   - value (Auto/green line): calibrated glucose from raw history (0x23) — primary display value
-    ///   - sensorGlucose (Sensor/blue line): i1*10 from brief history (0x24)
-    ///   - rawValue (Raw/orange line): same as sensorGlucose for history (i1*10)
+    ///   - sensorGlucose (Sensor/blue line): i1 × 18.0182 from brief history (0x24) — pre-cal estimate
+    ///   - rawValue (Raw/orange line): i1 × 10 from brief history — matches Android raw
     ///   - rawI1: i1 from brief history (ADC channel 1)
     ///   - rawI2: i2 from brief history (ADC channel 2)
     private func routeMergedHistoryToRepository() {
@@ -2040,9 +2043,10 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         for offset in allOffsets.sorted() {
             let calibrated = rawDict[offset] ?? 0              // Factory-calibrated (0x23) — Auto/green
             let brief = briefDict[offset]
-            let sensorGlucose = brief?.glucose ?? 0            // i1*10 (0x24) — Sensor/blue
+            let sensorGlucose = brief?.glucose ?? 0            // i1×18.0182 (0x24) — Sensor/blue (pre-cal)
             let i1 = brief?.i1 ?? 0                            // ADC channel 1
             let i2 = brief?.i2 ?? 0                            // ADC channel 2
+            let rawValue = i1 > 0 ? min(i1 * 10.0, 500.0) : Float(0)  // i1×10 — Raw/orange (matches Android)
 
             // Skip offsets with no data at all
             guard calibrated > 0 || sensorGlucose > 0 else { continue }
@@ -2050,11 +2054,11 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             let timestamp = activationDate.addingTimeInterval(TimeInterval(offset) * 60.0)
             readings.append((
                 timestamp: timestamp,
-                value: calibrated,                // 0 if raw history missing — no fallback
-                rawValue: sensorGlucose,          // i1*10 (closest to "raw" for history)
+                value: calibrated,                // Factory-calibrated (0x23) — Auto/green
+                rawValue: rawValue,               // i1×10 — Raw/orange (matches Android selectVendorRawLane)
                 rawI1: i1,                        // ADC channel 1 from brief (0x24)
                 rawI2: i2,                        // ADC channel 2 from brief (0x24)
-                sensorGlucose: sensorGlucose,
+                sensorGlucose: sensorGlucose,     // i1×18.0182 — Sensor/blue (pre-cal estimate)
                 sensorSerial: serial
             ))
         }
@@ -2089,11 +2093,11 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     /// Compute the estimated factory calibration delta from recent history data.
     ///
     /// The delta is `brief - raw`, where:
-    ///   - brief (GET_HISTORIES 0x24, 10-bit packed mg/dL) = pre-calibration sensor glucose
-    ///   - raw (GET_HISTORIES_RAW 0x23, 10-bit packed mg/dL) = factory-calibrated glucose (what official app shows)
+    ///   - brief (GET_HISTORIES 0x24): sensorGlucose = i1 × 18.0182 (pre-calibration estimate in mg/dL)
+    ///   - raw (GET_HISTORIES_RAW 0x23): factory-calibrated glucose (what official app shows)
     ///
-    /// The delta is typically negative (e.g., -5.0) because the pre-cal sensor value
-    /// is lower than the factory-calibrated value.
+    /// The delta is typically small and negative (e.g., -4.0) because the pre-cal estimate
+    /// is slightly lower than the factory-calibrated value.
     ///
     /// This delta is used to estimate the sensor (pre-cal) glucose from live F003 data:
     ///   sensorGlucose = F003_glucose + delta
