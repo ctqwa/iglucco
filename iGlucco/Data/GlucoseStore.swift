@@ -1,0 +1,139 @@
+// iGlucco - iOS/Mac CGM Monitor
+// Data/GlucoseStore.swift
+// SwiftData persistence for glucose readings
+
+import Foundation
+import SwiftData
+
+// MARK: - Persisted Glucose Reading (SwiftData Model)
+
+/// SwiftData model equivalent to Android Room HistoryReading entity.
+/// Values are always stored in mg/dL and converted on display.
+@Model
+final class PersistedGlucoseReading {
+    @Attribute(.unique) var compositeKey: String  // "timestamp_sensorSerial" for uniqueness
+    var timestamp: Date
+    var sensorSerial: String
+    var value: Float          // Calibrated/auto glucose (mg/dL)
+    var rawValue: Float       // Raw sensor value (mg/dL)
+    var rate: Float?          // Rate of change
+
+    init(timestamp: Date, sensorSerial: String, value: Float, rawValue: Float, rate: Float? = nil) {
+        self.compositeKey = "\(Int(timestamp.timeIntervalSince1970 * 1000))_\(sensorSerial)"
+        self.timestamp = timestamp
+        self.sensorSerial = sensorSerial
+        self.value = value
+        self.rawValue = rawValue
+        self.rate = rate
+    }
+
+    /// Convert to display model with unit conversion
+    func toGlucosePoint(unit: GlucoseUnit = .mgdL) -> GlucosePoint {
+        GlucosePoint(
+            value: unit.convert(value),
+            rawValue: unit.convert(rawValue),
+            timestamp: timestamp,
+            rate: rate.map { unit == .mmolL ? $0 / GlucoseUnit.conversionFactor : $0 },
+            sensorSerial: sensorSerial
+        )
+    }
+}
+
+// MARK: - Persisted Sensor Info
+
+@Model
+final class PersistedSensor {
+    @Attribute(.unique) var serial: String
+    var typeRaw: String
+    var statusRaw: String
+    var startDate: Date
+    var expectedEndDate: Date
+    var lastReading: Date?
+    var batteryLevel: Int?
+    /// Whether startDate was obtained from a reliable source (protocol data or user input)
+    /// rather than defaulting to Date() at first connection.
+    var startDateVerified: Bool = true
+
+    var sensorType: SensorType {
+        get { SensorType(rawValue: typeRaw) ?? .libre2 }
+        set { typeRaw = newValue.rawValue }
+    }
+
+    var sensorStatus: SensorStatus {
+        get { SensorStatus(rawValue: statusRaw) ?? .unknown }
+        set { statusRaw = newValue.rawValue }
+    }
+
+    init(serial: String, type: SensorType, status: SensorStatus = .active,
+         startDate: Date = Date(), expectedEndDate: Date? = nil,
+         startDateVerified: Bool = true) {
+        self.serial = serial
+        self.typeRaw = type.rawValue
+        self.statusRaw = status.rawValue
+        self.startDate = startDate
+        self.expectedEndDate = expectedEndDate ?? Calendar.current.date(
+            byAdding: .day, value: type.maxLifetimeDays, to: startDate
+        )!
+        self.startDateVerified = startDateVerified
+    }
+
+    func toSensorInfo() -> SensorInfo {
+        SensorInfo(
+            serial: serial,
+            type: sensorType,
+            status: sensorStatus,
+            startDate: startDate,
+            expectedEndDate: expectedEndDate,
+            lastReading: lastReading,
+            batteryLevel: batteryLevel,
+            startDateVerified: startDateVerified
+        )
+    }
+}
+
+// MARK: - Persisted Calibration Entry
+
+@Model
+final class PersistedCalibration {
+    var timestamp: Date
+    var sensorSerial: String
+    var sensorValueAuto: Float   // Auto/calibrated sensor value (mg/dL)
+    var sensorValueRaw: Float    // Raw sensor value (mg/dL)
+    var referenceValue: Float    // User-entered reference value (mg/dL)
+    var notes: String?
+
+    init(timestamp: Date, sensorSerial: String, sensorValueAuto: Float,
+         sensorValueRaw: Float, referenceValue: Float, notes: String? = nil) {
+        self.timestamp = timestamp
+        self.sensorSerial = sensorSerial
+        self.sensorValueAuto = sensorValueAuto
+        self.sensorValueRaw = sensorValueRaw
+        self.referenceValue = referenceValue
+        self.notes = notes
+    }
+}
+
+// MARK: - Database Container
+
+/// Creates and configures the SwiftData model container.
+@MainActor
+enum GlucoseDatabase {
+    static let shared: ModelContainer = {
+        let schema = Schema([
+            PersistedGlucoseReading.self,
+            PersistedSensor.self,
+            PersistedCalibration.self,
+        ])
+        let config = ModelConfiguration(
+            "iGlucco",
+            schema: schema,
+            isStoredInMemoryOnly: false,
+            allowsSave: true
+        )
+        do {
+            return try ModelContainer(for: schema, configurations: [config])
+        } catch {
+            fatalError("Failed to create ModelContainer: \(error)")
+        }
+    }()
+}

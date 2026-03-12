@@ -1,0 +1,683 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0A2F9F156B1A76EA27AA1027 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76566A546FFBEA7F69B6A9A9 /* DashboardView.swift */; };
+		0B575F32B500CD98DCF19810 /* SettingsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D307F3D8FC307E8D358BBC9A /* SettingsViewModel.swift */; };
+		231F6A4DC92FAA46FF780471 /* DiagnosticLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 050FC4689BBC2014160F3484 /* DiagnosticLog.swift */; };
+		2E5B26E925456409EC0E2231 /* AiDexConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10ACE6D18F6A88864263AAD3 /* AiDexConstants.swift */; };
+		34B8E11B89AEB67446BD2F99 /* GlucoseModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0473A09F276D0FB3172944C6 /* GlucoseModels.swift */; };
+		3B06D0C1A1E6C2FC04AFA502 /* SensorsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDB096FECD74BCEB477AAAC2 /* SensorsView.swift */; };
+		4301985F98BB63662A0B1FAD /* AlertModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80DDFF6FCF9008E2CCCE04A6 /* AlertModels.swift */; };
+		496D838680767950C716A0C7 /* DashboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2910EAEC5961157B2A2D45AE /* DashboardViewModel.swift */; };
+		4BAC83457A72BCEFD7C73D84 /* GlucoseModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0473A09F276D0FB3172944C6 /* GlucoseModels.swift */; };
+		5385B47EDEBE07AE304A2EEC /* DashboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2910EAEC5961157B2A2D45AE /* DashboardViewModel.swift */; };
+		572E583B0CD536CDB7FDD9D6 /* NightscoutService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 632B637431BCD85B6BACA793 /* NightscoutService.swift */; };
+		5AB758FD7950B39E10FC7727 /* BLEManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF160BB8B434BFEA03BB70BB /* BLEManager.swift */; };
+		6238638F1D7CC38144389FBD /* SettingsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D307F3D8FC307E8D358BBC9A /* SettingsViewModel.swift */; };
+		67EA7EF91A78A486D774EF7E /* NightscoutService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 632B637431BCD85B6BACA793 /* NightscoutService.swift */; };
+		69D82E542D68C6FAD2F8B9D0 /* BLEManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF160BB8B434BFEA03BB70BB /* BLEManager.swift */; };
+		6A94EC54C2119D1AA5B3615E /* GlucoseChartView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */; };
+		71454E08DE3B303846C26F1E /* GlucoseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 023A1FD2F40FEBB5B885421F /* GlucoseStore.swift */; };
+		7A2A6D5201FF17D27FDCC0F5 /* GlucoseRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 570AECD4B71E9F9B6A8B62EA /* GlucoseRepository.swift */; };
+		7CBC67273C2ECD07DF9BDEB1 /* AiDexProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BE345DA65F39084DAAEC67C /* AiDexProtocol.swift */; };
+		857466CDBA8222FD30D6ECA4 /* GlucoseValueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43525EE2F7C6421EE5A618D2 /* GlucoseValueView.swift */; };
+		862FC6E6117F174C5F115F70 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 739666CBEF042824464556B8 /* Assets.xcassets */; };
+		867F64806269841A1E89E7FF /* SensorViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE370F853216C18DEC300CCC /* SensorViewModel.swift */; };
+		8A7F778781F04B9E0ADFE35E /* GlucoseRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 570AECD4B71E9F9B6A8B62EA /* GlucoseRepository.swift */; };
+		8CC88668C944E86EF4B41A95 /* DiagnosticLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 050FC4689BBC2014160F3484 /* DiagnosticLog.swift */; };
+		8ECAEA088F4AA080A3F0AC26 /* SensorModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 648625A16D5A092E6B895417 /* SensorModels.swift */; };
+		90ADE60F60259F114E3AD16D /* HealthKitManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06B146AD1FDA488FF533F824 /* HealthKitManager.swift */; };
+		92CFEFF5AE55A726A7484262 /* StatsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF5B7915CB723304D4A20D34 /* StatsView.swift */; };
+		9A52B98C79D02CC6542330F7 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5B1B60350523A9008B9BDFC /* SettingsView.swift */; };
+		A626AF8BA79A7AAF3E948925 /* SensorsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDB096FECD74BCEB477AAAC2 /* SensorsView.swift */; };
+		A89752CABBB227D2735FCDFF /* NFCManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F400290B31CBC5A8E7B440FF /* NFCManager.swift */; };
+		AB46C74CE614C57A3A8E0930 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 739666CBEF042824464556B8 /* Assets.xcassets */; };
+		AD5F20464717A462B55ED059 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76566A546FFBEA7F69B6A9A9 /* DashboardView.swift */; };
+		BC5B1B30F4F112DACD901553 /* iGluccoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030448F1A074CD05F5E01C3C /* iGluccoApp.swift */; };
+		BDB5F1A715A735C5DE495D72 /* AiDexSensorManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468A05F4AE100138E34997AA /* AiDexSensorManager.swift */; };
+		C2777EB02E91E63480349781 /* StatsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */; };
+		C814D46DB6B55A385CF22E3A /* AiDexSensorManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468A05F4AE100138E34997AA /* AiDexSensorManager.swift */; };
+		C964833FB0373D58D309996D /* SensorModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 648625A16D5A092E6B895417 /* SensorModels.swift */; };
+		CA875BAA005E356D59E79F3A /* HealthKitManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06B146AD1FDA488FF533F824 /* HealthKitManager.swift */; };
+		D01742E8312A7A7B45A1E8CA /* AlertModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80DDFF6FCF9008E2CCCE04A6 /* AlertModels.swift */; };
+		D08715C701286B841527344B /* GlucoseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 023A1FD2F40FEBB5B885421F /* GlucoseStore.swift */; };
+		D19A7DC2FF2652340C0283D4 /* StatsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF5B7915CB723304D4A20D34 /* StatsView.swift */; };
+		D82B600C8A7ADE3931BE04A2 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5B1B60350523A9008B9BDFC /* SettingsView.swift */; };
+		D8AD0B625DB146F4154BA0EE /* GlucoseValueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43525EE2F7C6421EE5A618D2 /* GlucoseValueView.swift */; };
+		D9EA63628B9C1D9BBBBDBA6C /* AiDexConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10ACE6D18F6A88864263AAD3 /* AiDexConstants.swift */; };
+		DA9748D7023924D6AA21846E /* SensorViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE370F853216C18DEC300CCC /* SensorViewModel.swift */; };
+		DB7D907F9CDC408506820DED /* AiDexProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BE345DA65F39084DAAEC67C /* AiDexProtocol.swift */; };
+		E47B64935069E0849E8086A2 /* AlertManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2686469AF7500B2468D46A0D /* AlertManager.swift */; };
+		E945AD10CA944ECE10206D0D /* NFCManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F400290B31CBC5A8E7B440FF /* NFCManager.swift */; };
+		EF37681182D4E138B5EC17B0 /* StatsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */; };
+		F5EDEB690546AD0007DCA5FE /* GlucoseChartView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */; };
+		F71D0B7E0423E27EDFF3245A /* AlertManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2686469AF7500B2468D46A0D /* AlertManager.swift */; };
+		FFD58C1D22E9D7A2D93FF2AF /* iGluccoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030448F1A074CD05F5E01C3C /* iGluccoApp.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		023A1FD2F40FEBB5B885421F /* GlucoseStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseStore.swift; sourceTree = "<group>"; };
+		030448F1A074CD05F5E01C3C /* iGluccoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iGluccoApp.swift; sourceTree = "<group>"; };
+		0473A09F276D0FB3172944C6 /* GlucoseModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseModels.swift; sourceTree = "<group>"; };
+		050FC4689BBC2014160F3484 /* DiagnosticLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticLog.swift; sourceTree = "<group>"; };
+		06B146AD1FDA488FF533F824 /* HealthKitManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthKitManager.swift; sourceTree = "<group>"; };
+		10ACE6D18F6A88864263AAD3 /* AiDexConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AiDexConstants.swift; sourceTree = "<group>"; };
+		1BE345DA65F39084DAAEC67C /* AiDexProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AiDexProtocol.swift; sourceTree = "<group>"; };
+		2686469AF7500B2468D46A0D /* AlertManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertManager.swift; sourceTree = "<group>"; };
+		2910EAEC5961157B2A2D45AE /* DashboardViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardViewModel.swift; sourceTree = "<group>"; };
+		43525EE2F7C6421EE5A618D2 /* GlucoseValueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseValueView.swift; sourceTree = "<group>"; };
+		468A05F4AE100138E34997AA /* AiDexSensorManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AiDexSensorManager.swift; sourceTree = "<group>"; };
+		4BD14588ED5374D41381B3AA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		570AECD4B71E9F9B6A8B62EA /* GlucoseRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseRepository.swift; sourceTree = "<group>"; };
+		632B637431BCD85B6BACA793 /* NightscoutService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NightscoutService.swift; sourceTree = "<group>"; };
+		648625A16D5A092E6B895417 /* SensorModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorModels.swift; sourceTree = "<group>"; };
+		739666CBEF042824464556B8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsViewModel.swift; sourceTree = "<group>"; };
+		76566A546FFBEA7F69B6A9A9 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
+		80DDFF6FCF9008E2CCCE04A6 /* AlertModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertModels.swift; sourceTree = "<group>"; };
+		AE370F853216C18DEC300CCC /* SensorViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorViewModel.swift; sourceTree = "<group>"; };
+		BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseChartView.swift; sourceTree = "<group>"; };
+		BF5B7915CB723304D4A20D34 /* StatsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsView.swift; sourceTree = "<group>"; };
+		CA80F076A24048C2D3DC1930 /* iGlucco.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = iGlucco.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D307F3D8FC307E8D358BBC9A /* SettingsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsViewModel.swift; sourceTree = "<group>"; };
+		DDB096FECD74BCEB477AAAC2 /* SensorsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorsView.swift; sourceTree = "<group>"; };
+		DF160BB8B434BFEA03BB70BB /* BLEManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BLEManager.swift; sourceTree = "<group>"; };
+		E26F7C18FE88C33E8D0BF2CE /* iGlucco.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = iGlucco.entitlements; sourceTree = "<group>"; };
+		F400290B31CBC5A8E7B440FF /* NFCManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NFCManager.swift; sourceTree = "<group>"; };
+		F4E29F2D2C800458A4423D8A /* iGlucco.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = iGlucco.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F5B1B60350523A9008B9BDFC /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		087325750FC994C578DFC3AB /* Dashboard */ = {
+			isa = PBXGroup;
+			children = (
+				76566A546FFBEA7F69B6A9A9 /* DashboardView.swift */,
+			);
+			path = Dashboard;
+			sourceTree = "<group>";
+		};
+		160519546B5145C2C24670A1 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				739666CBEF042824464556B8 /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		182A7116077003C79A35B56F /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				B39F3A2DEB0C4F33A6A130B2 /* Charts */,
+				AF9E0EFFE3F6E223FAFDEE6D /* Components */,
+				087325750FC994C578DFC3AB /* Dashboard */,
+				FFD40D2E2111D43D806507DA /* Sensors */,
+				B980B183533283F5DABDA770 /* Settings */,
+				C593D6B603633A33D673B60D /* Stats */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		3D293EC3E84149F4D21FB800 /* AiDex */ = {
+			isa = PBXGroup;
+			children = (
+				10ACE6D18F6A88864263AAD3 /* AiDexConstants.swift */,
+				1BE345DA65F39084DAAEC67C /* AiDexProtocol.swift */,
+				468A05F4AE100138E34997AA /* AiDexSensorManager.swift */,
+			);
+			path = AiDex;
+			sourceTree = "<group>";
+		};
+		56C222E646A68590FF1876FC = {
+			isa = PBXGroup;
+			children = (
+				633ECDE8ABE5ECECBF891420 /* iGlucco */,
+				B0EBCA3CBDEF8A6ACD14224A /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		5ACF20164DD8EA4B15D860A1 /* Health */ = {
+			isa = PBXGroup;
+			children = (
+				06B146AD1FDA488FF533F824 /* HealthKitManager.swift */,
+			);
+			path = Health;
+			sourceTree = "<group>";
+		};
+		5C2DD296389E6D3E967E9199 /* Network */ = {
+			isa = PBXGroup;
+			children = (
+				632B637431BCD85B6BACA793 /* NightscoutService.swift */,
+			);
+			path = Network;
+			sourceTree = "<group>";
+		};
+		633ECDE8ABE5ECECBF891420 /* iGlucco */ = {
+			isa = PBXGroup;
+			children = (
+				E26F7C18FE88C33E8D0BF2CE /* iGlucco.entitlements */,
+				030448F1A074CD05F5E01C3C /* iGluccoApp.swift */,
+				4BD14588ED5374D41381B3AA /* Info.plist */,
+				AD6D122ED8E89F5F7CFB50BA /* Data */,
+				DC463F6C55CF3232BA1AA3E3 /* Models */,
+				160519546B5145C2C24670A1 /* Resources */,
+				BEF5036EA3D642346F32D5BC /* Services */,
+				A69716EEBD4603A41EEC2C52 /* ViewModels */,
+				182A7116077003C79A35B56F /* Views */,
+			);
+			path = iGlucco;
+			sourceTree = "<group>";
+		};
+		A69716EEBD4603A41EEC2C52 /* ViewModels */ = {
+			isa = PBXGroup;
+			children = (
+				2910EAEC5961157B2A2D45AE /* DashboardViewModel.swift */,
+				AE370F853216C18DEC300CCC /* SensorViewModel.swift */,
+				D307F3D8FC307E8D358BBC9A /* SettingsViewModel.swift */,
+				745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */,
+			);
+			path = ViewModels;
+			sourceTree = "<group>";
+		};
+		ACA76051DA1BAA44DB821D5E /* Bluetooth */ = {
+			isa = PBXGroup;
+			children = (
+				DF160BB8B434BFEA03BB70BB /* BLEManager.swift */,
+				3D293EC3E84149F4D21FB800 /* AiDex */,
+			);
+			path = Bluetooth;
+			sourceTree = "<group>";
+		};
+		AD6D122ED8E89F5F7CFB50BA /* Data */ = {
+			isa = PBXGroup;
+			children = (
+				570AECD4B71E9F9B6A8B62EA /* GlucoseRepository.swift */,
+				023A1FD2F40FEBB5B885421F /* GlucoseStore.swift */,
+			);
+			path = Data;
+			sourceTree = "<group>";
+		};
+		AF9E0EFFE3F6E223FAFDEE6D /* Components */ = {
+			isa = PBXGroup;
+			children = (
+				43525EE2F7C6421EE5A618D2 /* GlucoseValueView.swift */,
+			);
+			path = Components;
+			sourceTree = "<group>";
+		};
+		B0EBCA3CBDEF8A6ACD14224A /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F4E29F2D2C800458A4423D8A /* iGlucco.app */,
+				CA80F076A24048C2D3DC1930 /* iGlucco.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B39F3A2DEB0C4F33A6A130B2 /* Charts */ = {
+			isa = PBXGroup;
+			children = (
+				BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */,
+			);
+			path = Charts;
+			sourceTree = "<group>";
+		};
+		B980B183533283F5DABDA770 /* Settings */ = {
+			isa = PBXGroup;
+			children = (
+				F5B1B60350523A9008B9BDFC /* SettingsView.swift */,
+			);
+			path = Settings;
+			sourceTree = "<group>";
+		};
+		BE2C418D346E65A1D06D4CED /* NFC */ = {
+			isa = PBXGroup;
+			children = (
+				F400290B31CBC5A8E7B440FF /* NFCManager.swift */,
+			);
+			path = NFC;
+			sourceTree = "<group>";
+		};
+		BEF5036EA3D642346F32D5BC /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				2686469AF7500B2468D46A0D /* AlertManager.swift */,
+				050FC4689BBC2014160F3484 /* DiagnosticLog.swift */,
+				ACA76051DA1BAA44DB821D5E /* Bluetooth */,
+				5ACF20164DD8EA4B15D860A1 /* Health */,
+				5C2DD296389E6D3E967E9199 /* Network */,
+				BE2C418D346E65A1D06D4CED /* NFC */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		C593D6B603633A33D673B60D /* Stats */ = {
+			isa = PBXGroup;
+			children = (
+				BF5B7915CB723304D4A20D34 /* StatsView.swift */,
+			);
+			path = Stats;
+			sourceTree = "<group>";
+		};
+		DC463F6C55CF3232BA1AA3E3 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				80DDFF6FCF9008E2CCCE04A6 /* AlertModels.swift */,
+				0473A09F276D0FB3172944C6 /* GlucoseModels.swift */,
+				648625A16D5A092E6B895417 /* SensorModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		FFD40D2E2111D43D806507DA /* Sensors */ = {
+			isa = PBXGroup;
+			children = (
+				DDB096FECD74BCEB477AAAC2 /* SensorsView.swift */,
+			);
+			path = Sensors;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		0CF638C2774537DA6D1D229C /* iGlucco_macOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BA13B137E6BACA14D3414E86 /* Build configuration list for PBXNativeTarget "iGlucco_macOS" */;
+			buildPhases = (
+				D911C2AEE12CDC4304C12CF8 /* Sources */,
+				AC8065112835B4E10D68863E /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = iGlucco_macOS;
+			packageProductDependencies = (
+			);
+			productName = iGlucco_macOS;
+			productReference = CA80F076A24048C2D3DC1930 /* iGlucco.app */;
+			productType = "com.apple.product-type.application";
+		};
+		4FB8FA3F7B1E16D8D48999DE /* iGlucco_iOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 403762D77DA389149B63E555 /* Build configuration list for PBXNativeTarget "iGlucco_iOS" */;
+			buildPhases = (
+				556341400E9558216DABDB1E /* Sources */,
+				DE3A0C0565F2E5A90C4F9F1F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = iGlucco_iOS;
+			packageProductDependencies = (
+			);
+			productName = iGlucco_iOS;
+			productReference = F4E29F2D2C800458A4423D8A /* iGlucco.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		4569D45637E249F0B593AB64 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					0CF638C2774537DA6D1D229C = {
+						ProvisioningStyle = Automatic;
+					};
+					4FB8FA3F7B1E16D8D48999DE = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = C71621AF639A588A7A9801D9 /* Build configuration list for PBXProject "iGlucco" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 56C222E646A68590FF1876FC;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = B0EBCA3CBDEF8A6ACD14224A /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4FB8FA3F7B1E16D8D48999DE /* iGlucco_iOS */,
+				0CF638C2774537DA6D1D229C /* iGlucco_macOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AC8065112835B4E10D68863E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				862FC6E6117F174C5F115F70 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DE3A0C0565F2E5A90C4F9F1F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AB46C74CE614C57A3A8E0930 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		556341400E9558216DABDB1E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D9EA63628B9C1D9BBBBDBA6C /* AiDexConstants.swift in Sources */,
+				7CBC67273C2ECD07DF9BDEB1 /* AiDexProtocol.swift in Sources */,
+				C814D46DB6B55A385CF22E3A /* AiDexSensorManager.swift in Sources */,
+				F71D0B7E0423E27EDFF3245A /* AlertManager.swift in Sources */,
+				D01742E8312A7A7B45A1E8CA /* AlertModels.swift in Sources */,
+				69D82E542D68C6FAD2F8B9D0 /* BLEManager.swift in Sources */,
+				0A2F9F156B1A76EA27AA1027 /* DashboardView.swift in Sources */,
+				5385B47EDEBE07AE304A2EEC /* DashboardViewModel.swift in Sources */,
+				231F6A4DC92FAA46FF780471 /* DiagnosticLog.swift in Sources */,
+				F5EDEB690546AD0007DCA5FE /* GlucoseChartView.swift in Sources */,
+				4BAC83457A72BCEFD7C73D84 /* GlucoseModels.swift in Sources */,
+				8A7F778781F04B9E0ADFE35E /* GlucoseRepository.swift in Sources */,
+				D08715C701286B841527344B /* GlucoseStore.swift in Sources */,
+				D8AD0B625DB146F4154BA0EE /* GlucoseValueView.swift in Sources */,
+				90ADE60F60259F114E3AD16D /* HealthKitManager.swift in Sources */,
+				E945AD10CA944ECE10206D0D /* NFCManager.swift in Sources */,
+				572E583B0CD536CDB7FDD9D6 /* NightscoutService.swift in Sources */,
+				8ECAEA088F4AA080A3F0AC26 /* SensorModels.swift in Sources */,
+				867F64806269841A1E89E7FF /* SensorViewModel.swift in Sources */,
+				A626AF8BA79A7AAF3E948925 /* SensorsView.swift in Sources */,
+				D82B600C8A7ADE3931BE04A2 /* SettingsView.swift in Sources */,
+				6238638F1D7CC38144389FBD /* SettingsViewModel.swift in Sources */,
+				92CFEFF5AE55A726A7484262 /* StatsView.swift in Sources */,
+				EF37681182D4E138B5EC17B0 /* StatsViewModel.swift in Sources */,
+				FFD58C1D22E9D7A2D93FF2AF /* iGluccoApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D911C2AEE12CDC4304C12CF8 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2E5B26E925456409EC0E2231 /* AiDexConstants.swift in Sources */,
+				DB7D907F9CDC408506820DED /* AiDexProtocol.swift in Sources */,
+				BDB5F1A715A735C5DE495D72 /* AiDexSensorManager.swift in Sources */,
+				E47B64935069E0849E8086A2 /* AlertManager.swift in Sources */,
+				4301985F98BB63662A0B1FAD /* AlertModels.swift in Sources */,
+				5AB758FD7950B39E10FC7727 /* BLEManager.swift in Sources */,
+				AD5F20464717A462B55ED059 /* DashboardView.swift in Sources */,
+				496D838680767950C716A0C7 /* DashboardViewModel.swift in Sources */,
+				8CC88668C944E86EF4B41A95 /* DiagnosticLog.swift in Sources */,
+				6A94EC54C2119D1AA5B3615E /* GlucoseChartView.swift in Sources */,
+				34B8E11B89AEB67446BD2F99 /* GlucoseModels.swift in Sources */,
+				7A2A6D5201FF17D27FDCC0F5 /* GlucoseRepository.swift in Sources */,
+				71454E08DE3B303846C26F1E /* GlucoseStore.swift in Sources */,
+				857466CDBA8222FD30D6ECA4 /* GlucoseValueView.swift in Sources */,
+				CA875BAA005E356D59E79F3A /* HealthKitManager.swift in Sources */,
+				A89752CABBB227D2735FCDFF /* NFCManager.swift in Sources */,
+				67EA7EF91A78A486D774EF7E /* NightscoutService.swift in Sources */,
+				C964833FB0373D58D309996D /* SensorModels.swift in Sources */,
+				DA9748D7023924D6AA21846E /* SensorViewModel.swift in Sources */,
+				3B06D0C1A1E6C2FC04AFA502 /* SensorsView.swift in Sources */,
+				9A52B98C79D02CC6542330F7 /* SettingsView.swift in Sources */,
+				0B575F32B500CD98DCF19810 /* SettingsViewModel.swift in Sources */,
+				D19A7DC2FF2652340C0283D4 /* StatsView.swift in Sources */,
+				C2777EB02E91E63480349781 /* StatsViewModel.swift in Sources */,
+				BC5B1B30F4F112DACD901553 /* iGluccoApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		04FCA3EBACA549A73A20B75C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = iGlucco/iGlucco.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = iGlucco/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.iglucco.app;
+				PRODUCT_NAME = iGlucco;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		397142625A4887C6993D7327 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		468B9BF483194A074F680681 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = iGlucco/iGlucco.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = iGlucco/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.iglucco.app;
+				PRODUCT_NAME = iGlucco;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		8FF23773ACE79CAA1B0C4EDD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = iGlucco/iGlucco.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = iGlucco/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.iglucco.app;
+				PRODUCT_NAME = iGlucco;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
+		98A0EB7DE862EB2FD831B13E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = iGlucco/iGlucco.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = iGlucco/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.iglucco.app;
+				PRODUCT_NAME = iGlucco;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		F91662775C2BA5B81D625DE9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		403762D77DA389149B63E555 /* Build configuration list for PBXNativeTarget "iGlucco_iOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				04FCA3EBACA549A73A20B75C /* Debug */,
+				468B9BF483194A074F680681 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		BA13B137E6BACA14D3414E86 /* Build configuration list for PBXNativeTarget "iGlucco_macOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				98A0EB7DE862EB2FD831B13E /* Debug */,
+				8FF23773ACE79CAA1B0C4EDD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C71621AF639A588A7A9801D9 /* Build configuration list for PBXProject "iGlucco" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F91662775C2BA5B81D625DE9 /* Debug */,
+				397142625A4887C6993D7327 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 4569D45637E249F0B593AB64 /* Project object */;
+}

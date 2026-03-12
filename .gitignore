@@ -1,0 +1,30 @@
+# Xcode
+build/
+DerivedData/
+*.xcworkspace
+xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+
+# SPM
+.build/
+.swiftpm/
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# Backup copies (pre-refactor snapshots)
+iGlucco copy/
+iGlucco copy 2/
+iGlucco copy 3/
+
+# Scratch/temp files
+rawcontext.txt
+
+# Python
+__pycache__/
+*.pyc
+
+# Vendor (third-party binaries / IPA files — too large for git)
+vendor/
