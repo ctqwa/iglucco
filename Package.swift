@@ -34,6 +34,11 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("UserNotifications")
             ]
+        ),
+        .testTarget(
+            name: "iGluccoTests",
+            dependencies: ["iGlucco"],
+            path: "Tests"
         )
     ]
 )

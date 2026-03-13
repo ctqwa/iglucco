@@ -119,7 +119,7 @@ enum AiDexUUID {
 
 enum AiDexAdvertisement {
     /// Known AiDex device name prefixes from BLE advertisements
-    static let knownNamePrefixes = ["AiDex", "AIDEX", "Linx", "LINX", "CGM"]
+    static let knownNamePrefixes = ["AiDex", "AiDEX", "AIDEX", "Linx", "LINX", "CGM"]
 
     /// Check if a peripheral name looks like an AiDex sensor
     static func isAiDexDevice(name: String?) -> Bool {
