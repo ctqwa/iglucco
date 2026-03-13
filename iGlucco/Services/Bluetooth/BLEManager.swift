@@ -538,14 +538,75 @@ final class BLEManager: NSObject, ObservableObject {
                 performGATTConnect(peripheral: peripheral)
                 return
             } else {
-                dlog("BLE: retrievePeripherals returned empty for UUID \(lastUUID)")
+                dlog("BLE: retrievePeripherals returned empty for UUID \(lastUUID) — falling back to scan")
+                startScanForReconnect()
+                return
             }
         }
 
-        // If we can't retrieve the peripheral, stay disconnected.
-        // The user can manually scan from the Sensors tab.
-        dlog("BLE: cannot auto-reconnect to \(lastSerial): peripheral not found")
+        // No saved UUID at all — try scan-based reconnect
+        dlog("BLE: no saved peripheral UUID — trying scan-based reconnect for \(lastSerial)")
+        startScanForReconnect()
     }
+
+    /// Scan-based reconnect fallback: scan for the saved sensor by name when
+    /// `retrievePeripherals` can't find it (e.g., after macOS reboot, bluetoothd restart).
+    /// Auto-connects when the saved sensor is found. Times out after 30 seconds.
+    private func startScanForReconnect() {
+        guard centralManager.state == .poweredOn else {
+            dlog("BLE: Cannot start scan-for-reconnect — Bluetooth not powered on")
+            return
+        }
+
+        guard let savedSerial = UserDefaults.standard.string(forKey: "last_sensor_serial"),
+              !savedSerial.isEmpty else {
+            dlog("BLE: Cannot start scan-for-reconnect — no saved sensor serial")
+            return
+        }
+
+        // Don't start a new scan if we're already connecting/connected
+        guard connectionState == .disconnected || connectionState == .scanning else { return }
+
+        dlog("BLE: Starting scan-for-reconnect targeting serial \(savedSerial)")
+
+        // Restore sensor type early so we know how to handle the connection
+        if let typeString = UserDefaults.standard.string(forKey: "last_sensor_type"),
+           let sensorType = SensorType(rawValue: typeString) {
+            connectedSensorType = sensorType
+        }
+        sensorSerial = savedSerial
+
+        // Stop any existing scan, then start scanning with duplicates allowed
+        // (so we also catch broadcast glucose while searching)
+        centralManager.stopScan()
+        isBroadcastScanning = true
+        broadcastTargetName = savedSerial
+        broadcastSensorInfoEmitted = false
+
+        centralManager.scanForPeripherals(
+            withServices: nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+        )
+
+        // Enable auto-connect-on-discovery flag
+        scanReconnectTargetSerial = savedSerial
+
+        // Timeout after 60 seconds
+        let scanGeneration = reconnectAttempt
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60.0) { [weak self] in
+            guard let self = self else { return }
+            // Only cancel if we haven't connected and scan generation matches
+            guard self.scanReconnectTargetSerial != nil,
+                  self.connectionState == .disconnected || self.connectionState == .scanning,
+                  self.reconnectAttempt == scanGeneration else { return }
+            dlog("BLE: Scan-for-reconnect timed out after 60s")
+            self.scanReconnectTargetSerial = nil
+        }
+    }
+
+    /// Serial number of a sensor we're actively scanning to reconnect to.
+    /// When set, `didDiscover` will auto-connect matching peripherals.
+    private var scanReconnectTargetSerial: String?
 
     /// Actually perform the GATT connect (factored out of autoReconnect).
     private func performGATTConnect(peripheral: CBPeripheral) {
@@ -581,11 +642,48 @@ final class BLEManager: NSObject, ObservableObject {
         return nil
     }
 
+    private var reconnectAttempt: Int = 0
+    private static let maxReconnectAttempts = 60
+
     private func scheduleReconnect() {
         reconnectTimer?.invalidate()
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.connectionState == .disconnected else { return }
+        reconnectTimer = nil
+        reconnectAttempt = 0
+
+        // First attempt immediately
+        dlog("BLE: Reconnect — trying immediately")
+        autoReconnect()
+
+        // Then schedule retries with backoff
+        scheduleNextReconnectAttempt()
+    }
+
+    private func scheduleNextReconnectAttempt() {
+        reconnectAttempt += 1
+
+        guard reconnectAttempt < BLEManager.maxReconnectAttempts else {
+            dlog("BLE: Reconnect — giving up after \(reconnectAttempt) attempts, falling back to scan")
+            startScanForReconnect()
+            return
+        }
+
+        // Backoff: 2s, 3s, 5s, then 5s forever
+        let delay: TimeInterval
+        switch reconnectAttempt {
+        case 1: delay = 2.0
+        case 2: delay = 3.0
+        default: delay = 5.0
+        }
+
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            guard self.connectionState == .disconnected else {
+                self.reconnectTimer = nil
+                return
+            }
+            dlog("BLE: Reconnect attempt \(self.reconnectAttempt + 1)")
             self.autoReconnect()
+            self.scheduleNextReconnectAttempt()
         }
     }
 
@@ -906,6 +1004,24 @@ extension BLEManager: CBCentralManagerDelegate {
             )
         }
 
+        // === Auto-connect for scan-based reconnect ===
+        // When retrievePeripherals fails (e.g. after reboot), we fall back to scanning.
+        // If we discover a peripheral matching our target serial, connect immediately.
+        if let targetSerial = scanReconnectTargetSerial {
+            let name = peripheral.name ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            if let name = name, name.contains(targetSerial) {
+                dlog("BLE: Scan-for-reconnect found target \(name) — auto-connecting")
+                scanReconnectTargetSerial = nil
+                discoveredPeripherals[peripheral.identifier] = peripheral
+                connectedSensorType = identifySensorType(
+                    from: advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [],
+                    name: name
+                )
+                performGATTConnect(peripheral: peripheral)
+                return
+            }
+        }
+
         // === Device discovery for connection UI ===
         // (Skip adding to discoveredDevices if we're only broadcast scanning
         // and not in the interactive scan flow — reduces noise)
@@ -939,6 +1055,12 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connectionState = .connected
         connectedPeripheral = peripheral
+
+        // Stop reconnect timer — we're connected now
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        scanReconnectTargetSerial = nil
+        reconnectAttempt = 0
 
         // Save for auto-reconnect
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "last_peripheral_uuid")
@@ -1059,6 +1181,13 @@ extension BLEManager: CBCentralManagerDelegate {
         writeCharacteristic = nil
         notifyCharacteristic = nil
         dlog("BLE: DISCONNECTED from \(peripheral.name ?? "unknown"): \(error?.localizedDescription ?? "clean")\(isEncryptionReconnect ? " (encryption reconnect)" : "")\(isResetReconnect ? " (reset reconnect)" : "")")
+
+        // Restart broadcast scanning immediately — provides glucose data from advertisements
+        // as a bridge during the reconnect gap. macOS only delivers advertisements from
+        // disconnected peripherals, so this is useful precisely when GATT is down.
+        if !isEncryptionReconnect {
+            startBroadcastScanning()
+        }
 
         if isEncryptionReconnect {
             // Immediately reconnect — CoreBluetooth should auto-encrypt using stored LTK

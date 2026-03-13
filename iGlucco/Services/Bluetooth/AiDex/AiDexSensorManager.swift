@@ -228,6 +228,11 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     /// Time of GATT connection — used to enforce the 8-second bonding window
     private var gattConnectTime: Date?
 
+    /// Watchdog timer: disconnects if handshake hasn't completed within timeout.
+    /// Prevents indefinite hang in pre-streaming phases.
+    private var handshakeWatchdogItem: DispatchWorkItem?
+    private static let handshakeTimeout: TimeInterval = 30.0
+
     // MARK: Device Information
 
     /// Standard Device Information Service characteristics (read-only diagnostics)
@@ -287,6 +292,10 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         // (some AiDex services like F000/FF30 may only appear after bonding,
         // but nil discovery catches any unexpected services for diagnostics)
         peripheral.discoverServices(nil)
+
+        // Handshake watchdog: if we don't reach .streaming within 30s, force disconnect.
+        // BLEManager's reconnect logic will retry the connection.
+        scheduleHandshakeWatchdog(generation: connectionGeneration)
     }
 
     /// Detach from the peripheral and clean up
@@ -546,6 +555,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     private func resetState() {
         connectionGeneration += 1
         dlog("[AIDEX] resetState: generation now \(connectionGeneration)")
+        cancelHandshakeWatchdog()
         phase = .disconnected
         peripheral = nil
         charF001 = nil
@@ -612,6 +622,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         calibrationRangeStart = 0
         calibrationNewestIndex = 0
         calibrationDownloading = false
+        encryptionReconnectAttempted = false
         // Note: estimatedCalibrationDelta and hasCalibrationDelta are NOT reset
         // on reconnect — the calibration delta from a previous connection is still
         // valid for the same sensor and should be preserved until new history data
@@ -1066,6 +1077,33 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         }
     }
 
+    /// Handshake watchdog: force-disconnect if we haven't reached .streaming within the timeout.
+    /// This prevents indefinite hang when the sensor is unresponsive during handshake.
+    private func scheduleHandshakeWatchdog(generation: Int) {
+        handshakeWatchdogItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            guard self.connectionGeneration == generation else { return }
+            guard self.phase != .streaming, self.phase != .disconnected else { return }
+
+            let elapsed = self.connectionStartTime.map { Int(Date().timeIntervalSince($0)) } ?? 0
+            dlog("[AIDEX] WATCHDOG: Handshake did not complete within \(Int(AiDexSensorManager.handshakeTimeout))s (phase=\(self.phase), elapsed=\(elapsed)s) — force-disconnecting")
+
+            // Disconnect — BLEManager's didDisconnect will schedule a reconnect
+            if let peripheral = self.peripheral, let cm = self.centralManager {
+                cm.cancelPeripheralConnection(peripheral)
+            }
+        }
+        handshakeWatchdogItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + AiDexSensorManager.handshakeTimeout, execute: work)
+    }
+
+    /// Cancel the handshake watchdog (called when streaming starts).
+    private func cancelHandshakeWatchdog() {
+        handshakeWatchdogItem?.cancel()
+        handshakeWatchdogItem = nil
+    }
+
     // MARK: - Private: Sensor Info Emission
 
     /// Emit a SensorInfo to register this sensor with the repository.
@@ -1173,6 +1211,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         if !hasReceivedFirstDataFrame {
             hasReceivedFirstDataFrame = true
             phase = .streaming
+            cancelHandshakeWatchdog()
             consecutiveErrors = 0
             dlog("[AIDEX] ===== STREAMING STARTED! First glucose: \(glucoseMgDl) mg/dL (source: \(source)) =====")
             emitSensorInfo()
@@ -1331,6 +1370,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         if !hasReceivedFirstDataFrame {
             hasReceivedFirstDataFrame = true
             phase = .streaming
+            cancelHandshakeWatchdog()
             consecutiveErrors = 0
             logger.info("AiDex streaming started! First glucose: \(frame.glucoseMgDl) mg/dL (opcode: 0x\(String(frame.opcode, radix: 16, uppercase: true)))")
 
@@ -2622,6 +2662,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             if !hasReceivedFirstDataFrame {
                 hasReceivedFirstDataFrame = true
                 phase = .streaming
+                cancelHandshakeWatchdog()
                 consecutiveErrors = 0
                 dlog("[AIDEX] ===== 2AA7 STREAMING STARTED! First glucose: \(glucoseMgDl) mg/dL =====")
                 emitSensorInfo()
