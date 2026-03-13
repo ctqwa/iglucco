@@ -112,6 +112,10 @@ final class BLEManager: NSObject, ObservableObject {
     /// Parameters: array of calibration records, sensor serial
     var onCalibrationRecords: (([AiDexCalibrationRecord], String) -> Void)?
 
+    /// Called when SET_CALIBRATION gets a response from the sensor.
+    /// Parameters: success (bool), message (string)
+    var onCalibrationResult: ((Bool, String) -> Void)?
+
     // MARK: Sensor-Specific Managers
 
     /// AiDex sensor manager — handles the full AiDex protocol
@@ -184,6 +188,10 @@ final class BLEManager: NSObject, ObservableObject {
 
         aidexManager.onCalibrationRecords = { [weak self] records, serial in
             self?.onCalibrationRecords?(records, serial)
+        }
+
+        aidexManager.onCalibrationResult = { [weak self] success, message in
+            self?.onCalibrationResult?(success, message)
         }
 
         aidexManager.lookupPersistedSensor = { [weak self] serial in

@@ -290,7 +290,21 @@ enum AiDexParser {
         }
 
         let startIndex = UInt16(data[0]) | (UInt16(data[1]) << 8)
+
+        // Reject implausible startIndex values
+        guard startIndex <= 10000 else {
+            logger.warning("Calibration startIndex implausibly large: \(startIndex)")
+            return []
+        }
+
         let bodyData = data.subdata(in: 2..<data.count)
+
+        // Reject if body is not a multiple of row size (indicates corrupt data)
+        guard bodyData.count % AiDexHistoryOp.calibrationRowSize == 0 else {
+            logger.warning("Calibration body size \(bodyData.count) not a multiple of \(AiDexHistoryOp.calibrationRowSize)")
+            return []
+        }
+
         let rowCount = bodyData.count / AiDexHistoryOp.calibrationRowSize
         var records: [AiDexCalibrationRecord] = []
         records.reserveCapacity(rowCount)

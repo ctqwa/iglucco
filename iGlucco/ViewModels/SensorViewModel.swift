@@ -201,6 +201,18 @@ final class SensorViewModel: ObservableObject {
                 self?.handlePairingError(message)
             }
         }
+
+        // Wire calibration result callback (async success/failure from sensor)
+        bleManager.onCalibrationResult = { [weak self] success, message in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.calibrationSending = false
+                self.calibrationStatusMessage = message
+                if success {
+                    self.loadCalibrations()
+                }
+            }
+        }
     }
 
     // MARK: - Sensor List
@@ -354,6 +366,11 @@ final class SensorViewModel: ObservableObject {
 
     // MARK: - Calibration
 
+    /// Minimum interval between calibration commands (seconds).
+    private static let calibrationCooldown: TimeInterval = 30.0
+    /// Last time a calibration command was sent.
+    private var lastCalibrationTime: Date?
+
     /// Load calibration records from the repository for the current sensor.
     func loadCalibrations() {
         calibrationRecords = repository.getCalibrations()
@@ -363,6 +380,16 @@ final class SensorViewModel: ObservableObject {
     /// The value is parsed from `calibrationInputText` in the user's preferred unit,
     /// then converted to mg/dL for the sensor protocol.
     func sendCalibration() {
+        // Rate limiting: prevent rapid-fire calibrations
+        if let lastTime = lastCalibrationTime {
+            let elapsed = Date().timeIntervalSince(lastTime)
+            if elapsed < SensorViewModel.calibrationCooldown {
+                let remaining = Int(ceil(SensorViewModel.calibrationCooldown - elapsed))
+                calibrationStatusMessage = "Wait \(remaining)s before sending another calibration"
+                return
+            }
+        }
+
         let trimmed = calibrationInputText.trimmingCharacters(in: .whitespaces)
         guard let inputValue = Float(trimmed) else {
             calibrationStatusMessage = "Enter a valid number"
@@ -391,15 +418,17 @@ final class SensorViewModel: ObservableObject {
 
         let sent = bleManager.sendSetCalibration(glucoseMgDl: mgdl)
         if sent {
+            lastCalibrationTime = Date()
             let displayValue = unit == .mmolL
                 ? String(format: "%.1f mmol/L", inputValue)
                 : "\(mgdl) mg/dL"
-            calibrationStatusMessage = "Calibration sent: \(displayValue)"
+            calibrationStatusMessage = "Sending calibration: \(displayValue)..."
             calibrationInputText = ""
+            // calibrationSending stays true until async result callback
         } else {
-            calibrationStatusMessage = "Failed to send. Is sensor connected?"
+            calibrationStatusMessage = "Failed to send. Is sensor connected and handshake complete?"
+            calibrationSending = false
         }
-        calibrationSending = false
     }
 
     // MARK: - Polling (for live updates)

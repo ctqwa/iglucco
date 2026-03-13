@@ -1577,23 +1577,19 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         let plaintext = Data([0x10, 0xC1, 0xF3])
 
         // Encrypt with session key + SN-derived IV
-        let configCmd: Data
-        if let sessionKey = vendorSessionKey, let snIV = vendorSNDerivedIV {
-            if let encrypted = AiDexCryptoEngine.encryptCFB(
-                data: plaintext,
-                iv: Data(snIV),
-                key: sessionKey
-            ) {
-                configCmd = encrypted
-                dlog("[AIDEX] Post-BOND config encrypted: plaintext=\(AiDexParser.hexString(plaintext)) → ciphertext=\(AiDexParser.hexString(encrypted))")
-            } else {
-                dlog("[AIDEX] Post-BOND config: CFB encrypt failed, sending plaintext as fallback")
-                configCmd = plaintext
-            }
-        } else {
-            dlog("[AIDEX] Post-BOND config: no session key, sending plaintext as fallback")
-            configCmd = plaintext
+        guard let sessionKey = vendorSessionKey, let snIV = vendorSNDerivedIV else {
+            dlog("[AIDEX] Post-BOND config: FAILED — no session key (encryption required)")
+            return
         }
+        guard let configCmd = AiDexCryptoEngine.encryptCFB(
+            data: plaintext,
+            iv: Data(snIV),
+            key: sessionKey
+        ) else {
+            dlog("[AIDEX] Post-BOND config: FAILED — CFB encryption failed")
+            return
+        }
+        dlog("[AIDEX] Post-BOND config encrypted: plaintext=\(AiDexParser.hexString(plaintext)) → ciphertext=\(AiDexParser.hexString(configCmd))")
 
         let writeType: CBCharacteristicWriteType = f002.properties.contains(.write) ? .withResponse : .withoutResponse
         peripheral.writeValue(configCmd, for: f002, type: writeType)
@@ -1614,10 +1610,13 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
     /// Queue of pending F002 commands awaiting responses.
     /// Each entry is (plaintext: Data, label: String, handler: (Data) -> Void).
-    private var f002CommandQueue: [(plaintext: Data, label: String, handler: ((Data) -> Void)?)] = []
+    private var f002CommandQueue: [(plaintext: Data, label: String, handler: ((Data) -> Void)?, timeoutItem: DispatchWorkItem?)] = []
 
     /// Whether we're currently waiting for an F002 command response.
     private var f002CommandInFlight = false
+
+    /// Timeout for F002 command responses (seconds).
+    private static let f002CommandTimeout: TimeInterval = 10.0
 
     /// Send an encrypted F002 command and register a response handler.
     ///
@@ -1628,40 +1627,56 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     ///   - plaintext: Complete command bytes including CRC-16 trailer (from `AiDexCRC16.makeCommand`)
     ///   - label: Human-readable label for logging (e.g., "GET_DEVICE_INFO")
     ///   - handler: Optional callback invoked with the decrypted response payload
-    private func sendEncryptedF002Command(_ plaintext: Data, label: String, handler: ((Data) -> Void)? = nil) {
+    /// - Returns: true if the command was sent, false if encryption is unavailable
+    @discardableResult
+    private func sendEncryptedF002Command(_ plaintext: Data, label: String, handler: ((Data) -> Void)? = nil) -> Bool {
         guard let peripheral = peripheral, let f002 = charF002 else {
             dlog("[AIDEX] Cannot send \(label): no peripheral or F002")
-            return
+            return false
         }
 
-        // Encrypt with session key + SN-derived IV
-        let wireData: Data
-        if let sessionKey = vendorSessionKey, let snIV = vendorSNDerivedIV {
-            if let encrypted = AiDexCryptoEngine.encryptCFB(
-                data: plaintext,
-                iv: Data(snIV),
-                key: sessionKey
-            ) {
-                wireData = encrypted
-                dlog("[AIDEX] F002 \(label): plaintext=\(AiDexParser.hexString(plaintext)) → ciphertext=\(AiDexParser.hexString(encrypted))")
-            } else {
-                dlog("[AIDEX] F002 \(label): CFB encrypt failed, sending plaintext as fallback")
-                wireData = plaintext
-            }
-        } else {
-            dlog("[AIDEX] F002 \(label): no session key, sending plaintext")
-            wireData = plaintext
+        // Require session key — never send commands as plaintext
+        guard let sessionKey = vendorSessionKey, let snIV = vendorSNDerivedIV else {
+            dlog("[AIDEX] Cannot send \(label): no session key (encryption required)")
+            return false
         }
+
+        guard let encrypted = AiDexCryptoEngine.encryptCFB(
+            data: plaintext,
+            iv: Data(snIV),
+            key: sessionKey
+        ) else {
+            dlog("[AIDEX] Cannot send \(label): CFB encryption failed")
+            return false
+        }
+
+        dlog("[AIDEX] F002 \(label): plaintext=\(AiDexParser.hexString(plaintext)) → ciphertext=\(AiDexParser.hexString(encrypted))")
 
         let writeType: CBCharacteristicWriteType = f002.properties.contains(.write) ? .withResponse : .withoutResponse
-        peripheral.writeValue(wireData, for: f002, type: writeType)
-        dlog("[AIDEX] F002 \(label) SENT (\(wireData.count) bytes, writeType=\(writeType == .withResponse ? "withResponse" : "withoutResponse"))")
+        peripheral.writeValue(encrypted, for: f002, type: writeType)
+        dlog("[AIDEX] F002 \(label) SENT (\(encrypted.count) bytes, writeType=\(writeType == .withResponse ? "withResponse" : "withoutResponse"))")
 
-        // Register response handler
+        // Register response handler with timeout
         if let handler = handler {
-            f002CommandQueue.append((plaintext: plaintext, label: label, handler: handler))
+            let gen = connectionGeneration
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                guard let self = self, self.connectionGeneration == gen else { return }
+                // Find and remove the timed-out entry
+                if let idx = self.f002CommandQueue.firstIndex(where: { $0.plaintext[0] == plaintext[0] && $0.label == label }) {
+                    let entry = self.f002CommandQueue.remove(at: idx)
+                    self.f002CommandInFlight = !self.f002CommandQueue.isEmpty
+                    dlog("[AIDEX] F002 \(entry.label) TIMED OUT after \(Int(AiDexSensorManager.f002CommandTimeout))s")
+                    // Deliver a synthetic empty response so the handler knows it failed
+                    // (handlers check data.count and status byte)
+                    entry.handler?(Data())
+                }
+            }
+            f002CommandQueue.append((plaintext: plaintext, label: label, handler: handler, timeoutItem: timeoutItem))
             f002CommandInFlight = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + AiDexSensorManager.f002CommandTimeout, execute: timeoutItem)
         }
+
+        return true
     }
 
     /// Decrypt an F002 response notification and dispatch to the registered handler.
@@ -1704,6 +1719,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             // Find matching command in queue
             if let idx = f002CommandQueue.firstIndex(where: { $0.plaintext[0] == echoOpcode }) {
                 let entry = f002CommandQueue.remove(at: idx)
+                entry.timeoutItem?.cancel()
                 f002CommandInFlight = !f002CommandQueue.isEmpty
 
                 if statusByte == 0x01 {
@@ -1871,6 +1887,10 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     /// Callback for calibration records received from the sensor.
     /// Called when calibration records are parsed (from GET_CALIBRATION or AUTO_UPDATE_CALIBRATION).
     var onCalibrationRecords: (([AiDexCalibrationRecord], String) -> Void)?
+
+    /// Callback for calibration result (success/failure) from SET_CALIBRATION.
+    /// Parameter: true if sensor accepted, false if rejected or timed out.
+    var onCalibrationResult: ((Bool, String) -> Void)?
 
     /// Parse GET_DEVICE_INFO (0x21) response.
     ///
@@ -2540,6 +2560,19 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     /// - Returns: true if the command was sent
     @discardableResult
     func sendSetCalibration(glucoseMgDl: Int) -> Bool {
+        // Guard: must have session key (encryption required)
+        guard vendorSessionKey != nil else {
+            dlog("[AIDEX] Cannot send calibration: no session key (handshake not complete)")
+            return false
+        }
+
+        // Guard: must not be in warmup
+        if let warmupEnd = warmupEndTime, Date() < warmupEnd {
+            let remaining = Int(warmupEnd.timeIntervalSince(Date()))
+            dlog("[AIDEX] Cannot send calibration: sensor is warming up (\(remaining)s remaining)")
+            return false
+        }
+
         guard let currentOffset = sensorCurrentOffset, currentOffset > 0 else {
             dlog("[AIDEX] Cannot send calibration: no current sensor offset available")
             return false
@@ -2570,18 +2603,22 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
     /// Handle SET_CALIBRATION response.
     private func handleSetCalibrationResponse(_ data: Data) {
+        // Empty data = timeout (synthetic response from command timeout handler)
         guard data.count >= 2 else {
-            dlog("[AIDEX] SET_CALIBRATION response too short: \(data.count) bytes")
+            dlog("[AIDEX] SET_CALIBRATION: \(data.isEmpty ? "TIMED OUT" : "response too short (\(data.count) bytes)")")
+            onCalibrationResult?(false, data.isEmpty ? "Calibration timed out — no response from sensor" : "Invalid response from sensor")
             return
         }
 
         let statusByte = data[1]
         if statusByte == 0x01 {
             dlog("[AIDEX] SET_CALIBRATION: SUCCESS — refreshing calibration data")
+            onCalibrationResult?(true, "Calibration accepted by sensor")
             // Refresh calibration list to include the new calibration
             sendGetCalibrationRange()
         } else {
             dlog("[AIDEX] SET_CALIBRATION: FAILED (status=0x\(String(statusByte, radix: 16)))")
+            onCalibrationResult?(false, "Sensor rejected calibration (status: 0x\(String(statusByte, radix: 16, uppercase: true)))")
         }
     }
 
