@@ -509,6 +509,11 @@ enum AiDexCRC16 {
     /// - `makeCommand(0x11)` → `[0x11, 0xE0, 0xE3]` (GET_START_TIME, no params)
     /// - `makeCommand(0x24, 0x10, 0x3C)` → `[0x24, 0x10, 0x3C, CRC_lo, CRC_hi]` (GET_HISTORIES, offset=0x3C10)
     static func makeCommand(_ opcode: UInt8, _ params: UInt8...) -> Data {
+        return makeCommand(opcode, params)
+    }
+
+    /// Build a complete F002 command from opcode + parameter array + CRC-16 trailer.
+    static func makeCommand(_ opcode: UInt8, _ params: [UInt8]) -> Data {
         var payload = [opcode] + params
         let crc = checksum(payload)
         payload.append(UInt8(crc & 0xFF))         // CRC low byte
@@ -568,6 +573,13 @@ enum AiDexF002Opcode {
     /// Get sensor start time and current offset
     static let getStartTime: UInt8 = 0x11
 
+    /// Start new sensor (set activation datetime)
+    /// Confirmed by ARM64 disassembly of `AidexXController::newSensor()` at 0x5a020:
+    ///   sendCommand(opcode=0x20, data=buffer, length=9, flag=false)
+    /// Java operation ID 0x0200 → wire opcode 0x20.
+    /// Payload: [year_lo, year_hi, month, day, hour, minute, second, tz_quarters, dst_quarters]
+    static let setNewSensor: UInt8 = 0x20
+
     /// Get device info (activation date, firmware, model)
     static let getDeviceInfo: UInt8 = 0x21
 
@@ -580,8 +592,17 @@ enum AiDexF002Opcode {
     /// Get brief/calibrated history page (2-byte entries: sensor_glucose + flags, 10-bit packed)
     static let getHistories: UInt8 = 0x24
 
-    /// Get calibration range
+    /// Set calibration (send blood glucose reference to sensor)
+    /// Inferred from JNI: calibration(int glucoseMgDl, int timeOffsetMinutes)
+    /// Wire: [0x25, glucose_lo, glucose_hi, offset_lo, offset_hi, CRC16_lo, CRC16_hi]
+    static let setCalibration: UInt8 = 0x25
+
+    /// Get calibration range (start index, newest index)
     static let getCalibrationRange: UInt8 = 0x26
+
+    /// Get calibration record by index
+    /// Wire: [0x27, index_lo, index_hi, CRC16_lo, CRC16_hi]
+    static let getCalibration: UInt8 = 0x27
 
     /// Set config 0x34 (purpose unknown, param=0x01)
     static let setConfig34: UInt8 = 0x34

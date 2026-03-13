@@ -374,6 +374,48 @@ final class GlucoseRepository: ObservableObject {
         try? modelContext.save()
     }
 
+    /// Store a calibration record received from the sensor hardware.
+    /// Deduplicates by (sensorSerial, calibrationIndex).
+    func storeSensorCalibration(sensorSerial: String, calibrationIndex: Int,
+                                 timeOffsetMinutes: Int, referenceGlucoseMgDl: Int,
+                                 cf: Float, calibrationOffset: Float,
+                                 sensorStartDate: Date) {
+        // Check for existing record with same sensor + index
+        let idx = calibrationIndex
+        let serial = sensorSerial
+        let predicate = #Predicate<PersistedCalibration> {
+            $0.sensorSerial == serial && $0.calibrationIndex == idx && $0.isFromSensor == true
+        }
+        let descriptor = FetchDescriptor<PersistedCalibration>(predicate: predicate)
+        if let existing = try? modelContext.fetch(descriptor), !existing.isEmpty {
+            // Update existing record
+            for record in existing {
+                record.cf = cf
+                record.calibrationOffset = calibrationOffset
+                record.referenceValue = Float(referenceGlucoseMgDl)
+                record.timeOffsetMinutes = timeOffsetMinutes
+            }
+            try? modelContext.save()
+            return
+        }
+
+        let timestamp = sensorStartDate.addingTimeInterval(TimeInterval(timeOffsetMinutes) * 60.0)
+        let cal = PersistedCalibration(
+            timestamp: timestamp,
+            sensorSerial: sensorSerial,
+            sensorValueAuto: 0,  // Not available from sensor record
+            sensorValueRaw: 0,   // Not available from sensor record
+            referenceValue: Float(referenceGlucoseMgDl),
+            calibrationIndex: calibrationIndex,
+            timeOffsetMinutes: timeOffsetMinutes,
+            cf: cf,
+            calibrationOffset: calibrationOffset,
+            isFromSensor: true
+        )
+        modelContext.insert(cal)
+        try? modelContext.save()
+    }
+
     func getCalibrations(for serial: String? = nil) -> [PersistedCalibration] {
         let targetSerial = serial ?? currentSensorSerial
         guard !targetSerial.isEmpty else { return [] }

@@ -107,19 +107,33 @@ final class PersistedSensor {
 final class PersistedCalibration {
     var timestamp: Date
     var sensorSerial: String
-    var sensorValueAuto: Float   // Auto/calibrated sensor value (mg/dL)
-    var sensorValueRaw: Float    // Raw sensor value (mg/dL)
-    var referenceValue: Float    // User-entered reference value (mg/dL)
+    var sensorValueAuto: Float   // Auto/calibrated sensor value at time of calibration (mg/dL)
+    var sensorValueRaw: Float    // Raw sensor value at time of calibration (mg/dL)
+    var referenceValue: Float    // User-entered blood glucose reference (mg/dL)
     var notes: String?
 
+    // Sensor-side calibration fields (from GET_CALIBRATION / AUTO_UPDATE_CALIBRATION)
+    var calibrationIndex: Int    // Sequential index from sensor (0 = local-only calibration)
+    var timeOffsetMinutes: Int   // Minutes since sensor start when calibration was entered
+    var cf: Float                // Calibration factor from sensor (u16/100)
+    var calibrationOffset: Float // Calibration offset from sensor (s16/100, signed)
+    var isFromSensor: Bool       // true = received from sensor hardware, false = local-only
+
     init(timestamp: Date, sensorSerial: String, sensorValueAuto: Float,
-         sensorValueRaw: Float, referenceValue: Float, notes: String? = nil) {
+         sensorValueRaw: Float, referenceValue: Float, notes: String? = nil,
+         calibrationIndex: Int = 0, timeOffsetMinutes: Int = 0,
+         cf: Float = 0, calibrationOffset: Float = 0, isFromSensor: Bool = false) {
         self.timestamp = timestamp
         self.sensorSerial = sensorSerial
         self.sensorValueAuto = sensorValueAuto
         self.sensorValueRaw = sensorValueRaw
         self.referenceValue = referenceValue
         self.notes = notes
+        self.calibrationIndex = calibrationIndex
+        self.timeOffsetMinutes = timeOffsetMinutes
+        self.cf = cf
+        self.calibrationOffset = calibrationOffset
+        self.isFromSensor = isFromSensor
     }
 }
 

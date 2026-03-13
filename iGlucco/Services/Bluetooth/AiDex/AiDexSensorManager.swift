@@ -75,6 +75,9 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     @Published private(set) var dataFramesReceived: Int = 0
     @Published private(set) var statusFramesReceived: Int = 0
 
+    /// Whether the sensor needs activation (GET_START_TIME returned all-zeros).
+    @Published private(set) var needsActivation: Bool = false
+
     // MARK: - Callbacks
 
     /// Called when a valid glucose reading is parsed from F003
@@ -396,24 +399,51 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         return sent
     }
 
-    /// User-initiated sensor reset via plaintext maintenance write.
+    /// User-initiated sensor reset via encrypted F002 commands.
     ///
-    /// Unlike DELETE_BOND, RESET does have a plaintext FF32 fallback path in Android
-    /// (`resetSensor` Strategy 2). Writes `[0x0F, 0x00]` to FF32 or charProprietaryW.
+    /// Follows the Android `resetSensor()` sequence confirmed by ARM64 disassembly:
+    ///   1. CLEAR_STORAGE (0xF3) — clears stored history data (no payload)
+    ///   2. RESET (0xF0) — resets the sensor hardware (no payload)
+    ///
+    /// Both are sent as encrypted F002 commands (opcode + CRC16, no additional params).
+    /// After reset, the sensor will disconnect. The caller should handle reconnection.
+    ///
+    /// Falls back to plaintext write if no session key is available.
     ///
     /// WARNING: This is a destructive operation — it resets the sensor hardware.
     ///
     /// Returns true if the command was sent.
     @discardableResult
     func sendResetSensor() -> Bool {
+        // Primary path: encrypted F002 commands (requires session key)
+        if vendorSessionKey != nil && vendorSNDerivedIV != nil && charF002 != nil {
+            dlog("[AIDEX] ===== RESET SENSOR: sending CLEAR_STORAGE (0xF3) then RESET (0xF0) via encrypted F002 =====")
+
+            // Step 1: CLEAR_STORAGE (0xF3), no payload
+            let clearCmd = AiDexCRC16.makeCommand(AiDexF002Opcode.clearStorage)
+            sendEncryptedF002Command(clearCmd, label: "CLEAR_STORAGE") { [weak self] response in
+                guard let self = self else { return }
+                let status = response.count >= 2 ? response[1] : 0xFF
+                dlog("[AIDEX] CLEAR_STORAGE response: status=0x\(String(format: "%02X", status))")
+
+                // Step 2: RESET (0xF0), no payload
+                let resetCmd = AiDexCRC16.makeCommand(AiDexF002Opcode.reset)
+                self.sendEncryptedF002Command(resetCmd, label: "RESET") { response in
+                    let resetStatus = response.count >= 2 ? response[1] : 0xFF
+                    dlog("[AIDEX] RESET response: status=0x\(String(format: "%02X", resetStatus))")
+                    dlog("[AIDEX] Sensor should disconnect shortly after reset")
+                }
+            }
+            return true
+        }
+
+        // Fallback: plaintext write (unlikely to work — our sensor has no FF32)
         guard let peripheral = peripheral else {
             dlog("[AIDEX] Cannot reset sensor: no peripheral")
             return false
         }
-
-        // Resolve maintenance write characteristic: prefer FF32, fall back to charProprietaryW (984227F3)
         guard let maintenanceChar = charFF32 ?? charProprietaryW else {
-            dlog("[AIDEX] Cannot reset sensor: no FF32 or proprietary write characteristic available")
+            dlog("[AIDEX] Cannot reset sensor: no session key for F002 and no FF32/proprietary write characteristic")
             return false
         }
 
@@ -422,25 +452,92 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         let writeType: CBCharacteristicWriteType = maintenanceChar.properties.contains(.writeWithoutResponse)
             ? .withoutResponse : .withResponse
         peripheral.writeValue(resetCommand, for: maintenanceChar, type: writeType)
-        dlog("[AIDEX] Sent RESET command [0x0F, 0x00] to \(charName)")
+        dlog("[AIDEX] Sent RESET command [0x0F, 0x00] to \(charName) (plaintext fallback — no session key)")
         return true
     }
 
-    /// Handle data received on any characteristic (called by BLEManager's delegate)
-    func handleCharacteristicUpdate(_ characteristic: CBCharacteristic, data: Data) {
-        switch characteristic.uuid {
-        case AiDexUUID.dataStream:
-            handleF003Notification(data)
-        case AiDexUUID.statusHandshake:
-            handleF002Notification(data)
-        case AiDexUUID.authControl:
-            handleF001Notification(data)
-        case AiDexUUID.vendorNotify:
-            handleFF31Notification(data)
-        case AiDexUUID.cgmMeasurement:
-            handle2AA7Notification(data)
-        default:
-            logger.debug("Unexpected notification on \(characteristic.uuid): \(AiDexParser.hexString(data))")
+    /// Activate a new (not-yet-started) sensor by sending SET_NEW_SENSOR with the current datetime.
+    ///
+    /// Sends encrypted F002 command with opcode 0x20 + 9-byte datetime payload + CRC16.
+    /// Format confirmed by ARM64 disassembly of `AidexXController::newSensor()` at 0x5a020:
+    ///   [year_lo, year_hi, month, day, hour, minute, second, timezone, dstOffset]
+    ///
+    /// On success, the sensor begins its ~7-minute warmup period. The response handler
+    /// re-queries GET_START_TIME to confirm activation and then proceeds with history fetch.
+    func sendStartNewSensor() {
+        guard vendorSessionKey != nil else {
+            dlog("[AIDEX] Cannot send SET_NEW_SENSOR: no session key")
+            return
+        }
+
+        let now = Date()
+        let calendar = Calendar.current
+        let year = UInt16(calendar.component(.year, from: now))
+        let month = UInt8(calendar.component(.month, from: now))
+        let day = UInt8(calendar.component(.day, from: now))
+        let hour = UInt8(calendar.component(.hour, from: now))
+        let minute = UInt8(calendar.component(.minute, from: now))
+        let second = UInt8(calendar.component(.second, from: now))
+        // Timezone in 15-minute increments (signed)
+        let tzSeconds = TimeZone.current.secondsFromGMT(for: now)
+        let tzQuarters = Int8(tzSeconds / (15 * 60))
+        // DST offset in 15-minute increments
+        let dstSeconds = TimeZone.current.daylightSavingTimeOffset(for: now)
+        let dstQuarters = UInt8(Int(dstSeconds) / (15 * 60))
+
+        dlog("[AIDEX] ===== START NEW SENSOR: \(year)-\(String(format: "%02d", month))-\(String(format: "%02d", day)) " +
+             "\(String(format: "%02d", hour)):\(String(format: "%02d", minute)):\(String(format: "%02d", second)) " +
+             "tz=\(tzQuarters)q dst=\(dstQuarters)q =====")
+
+        let yearLo = UInt8(year & 0xFF)
+        let yearHi = UInt8(year >> 8)
+        let params: [UInt8] = [yearLo, yearHi, month, day, hour, minute, second, UInt8(bitPattern: tzQuarters), dstQuarters]
+        let cmd = AiDexCRC16.makeCommand(AiDexF002Opcode.setNewSensor, params)
+        sendEncryptedF002Command(cmd, label: "SET_NEW_SENSOR") { [weak self] response in
+            self?.handleSetNewSensorResponse(response)
+        }
+    }
+
+    /// Handle SET_NEW_SENSOR (0x20) response.
+    private func handleSetNewSensorResponse(_ data: Data) {
+        let status = data.count >= 2 ? data[1] : 0xFF
+        let success = status == 0x01
+        if success {
+            dlog("[AIDEX] ===== SET_NEW_SENSOR SUCCESS — sensor activated! =====")
+            needsActivation = false
+            // DO NOT reset newSensorAttempted — keeps it true to prevent double activation
+            // if GET_START_TIME is re-queried and returns stale offset=0.
+
+            // Set start date to NOW — the sensor was just activated.
+            // The 2AAA characteristic may not be updated yet (it returned zeros before activation),
+            // so we use the known activation time rather than re-querying.
+            let now = Date()
+            sensorStartDate = now
+            sensorActivationDate = now
+
+            // Start 10-minute warmup period — sensor electrodes need to stabilize.
+            // During warmup, readings are noisy (electrode settling) or zero (sensor initializing).
+            warmupEndTime = now.addingTimeInterval(10 * 60)
+            dlog("[AIDEX] Warmup period started, ends at \(warmupEndTime!)")
+
+            // Reset history offsets — new sensor means history starts from scratch
+            historyBriefStart = nil
+            historyRawStart = nil
+            historyNewest = nil
+            briefHistoryEntries = []
+            rawHistoryEntries = []
+            historyBriefFetchComplete = false
+            historyRawFetchComplete = false
+
+            // Go directly to history range fetch — do NOT re-query GET_START_TIME,
+            // which would return stale data and potentially trigger a second activation attempt.
+            sendGetHistoryRange()
+        } else {
+            let resCode = String(format: "0x%02X", status)
+            dlog("[AIDEX] SET_NEW_SENSOR FAILED (resCode=\(resCode)) — proceeding with data flow anyway")
+            // Don't retry — the opcode and format are confirmed by disassembly.
+            // If it fails, it's likely a sensor-side issue (already activated, hardware error, etc.)
+            sendGetHistoryRange()
         }
     }
 
@@ -501,6 +598,9 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         f002CommandInFlight = false
         sensorActivationDate = nil
         sensorCurrentOffset = nil
+        newSensorAttempted = false
+        warmupEndTime = nil
+        needsActivation = false
         historyBriefStart = nil
         historyRawStart = nil
         historyNewest = nil
@@ -508,6 +608,10 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         rawHistoryEntries = []
         historyBriefFetchComplete = false
         historyRawFetchComplete = false
+        calibrationRecords = []
+        calibrationRangeStart = 0
+        calibrationNewestIndex = 0
+        calibrationDownloading = false
         // Note: estimatedCalibrationDelta and hasCalibrationDelta are NOT reset
         // on reconnect — the calibration delta from a previous connection is still
         // valid for the same sensor and should be preserved until new history data
@@ -996,15 +1100,25 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             dlog("[AIDEX] emitSensorInfo: no persisted sensor found for serial=\(sensorSerial), using Date() = \(startDate) (UNVERIFIED)")
         }
 
+        // Determine sensor status — use .warmingUp if we're still in the warmup window
+        let sensorStatus: SensorStatus
+        if let warmupEnd = warmupEndTime, Date() < warmupEnd {
+            sensorStatus = .warmingUp
+            let remaining = warmupEnd.timeIntervalSinceNow
+            dlog("[AIDEX] emitSensorInfo: sensor is warming up (\(Int(remaining))s remaining)")
+        } else {
+            sensorStatus = .active
+        }
+
         let info = SensorInfo(
             serial: sensorSerial,
             type: .aidex,
-            status: .active,
+            status: sensorStatus,
             startDate: startDate,
             batteryLevel: batteryLevel,
             startDateVerified: verified
         )
-        dlog("[AIDEX] Emitting SensorInfo: serial=\(sensorSerial), status=active, startDate=\(startDate), battery=\(batteryLevel.map { "\($0)%" } ?? "nil")")
+        dlog("[AIDEX] Emitting SensorInfo: serial=\(sensorSerial), status=\(sensorStatus), startDate=\(startDate), battery=\(batteryLevel.map { "\($0)%" } ?? "nil")")
         dlog("[AIDEX] onSensorInfo callback is \(onSensorInfo != nil ? "SET" : "NIL")")
         onSensorInfo?(info)
     }
@@ -1055,6 +1169,7 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     private func deliverGlucoseReading(glucoseMgDl: Float, rawI1: Float, rawI2: Float, source: String) {
         dataFramesReceived += 1
 
+        // Emit sensor info on first data frame (even during warmup)
         if !hasReceivedFirstDataFrame {
             hasReceivedFirstDataFrame = true
             phase = .streaming
@@ -1065,6 +1180,23 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
         lastDataFrameTime = Date()
         consecutiveErrors = 0
+
+        // glucose=0 is a sentinel meaning "no valid data" (warmup or dead sensor).
+        // Log the raw ADC values (which ARE valid during warmup) but don't deliver
+        // auto=0 to chart/alerts — it would show as a spike at 0 and trigger low alerts.
+        if glucoseMgDl == 0 {
+            let rawValue = rawI1 > 0 ? rawI1 * 10.0 : 0
+            let sensorGlucose = rawI1 > 0 ? rawI1 * 18.0182 : 0
+            dlog("[AIDEX] glucose=0 (no cal data): rawI1=\(String(format: "%.2f", rawI1)) rawI2=\(String(format: "%.2f", rawI2)) rawValue=\(String(format: "%.1f", rawValue)) sensorGlucose=\(String(format: "%.1f", sensorGlucose)) (source=\(source))")
+            return
+        }
+
+        // First valid glucose > 0 — warmup is complete
+        if warmupEndTime != nil {
+            dlog("[AIDEX] ===== WARMUP COMPLETE — first valid glucose: \(glucoseMgDl) mg/dL =====")
+            warmupEndTime = nil
+            emitSensorInfo()  // Re-emit with .active status
+        }
 
         let autoValue = glucoseMgDl
 
@@ -1178,12 +1310,11 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         // Extract time offset from bytes[4-5] (little-endian, minutes)
         let timeOffset = UInt16(decrypted[4]) | (UInt16(decrypted[5]) << 8)
 
-        // Sanity check: glucose 0 means no data (sensor warming up, etc.)
         if glucose10bit == 0 {
-            dlog("[AIDEX-DEC] Vendor decrypt: glucose=0 (no data/warmup)")
+            dlog("[AIDEX-DEC] Vendor decrypt: glucose=0 (warmup/no data), i1=\(String(format: "%.2f", i1)) i2=\(String(format: "%.2f", i2)) rawValue=\(String(format: "%.1f", i1 * 10)) sensorGlucose=\(String(format: "%.1f", i1 * 18.0182)) timeOffset=\(timeOffset)min")
+        } else {
+            dlog("[AIDEX-DEC] >>> VENDOR SESSION KEY GLUCOSE: \(glucoseMgDl) mg/dL, i1=\(String(format: "%.2f", i1)), i2=\(String(format: "%.2f", i2)), timeOffset=\(timeOffset)min <<<")
         }
-
-        dlog("[AIDEX-DEC] >>> VENDOR SESSION KEY GLUCOSE: \(glucoseMgDl) mg/dL, i1=\(String(format: "%.2f", i1)), i2=\(String(format: "%.2f", i2)), timeOffset=\(timeOffset)min <<<")
 
         return F003DecryptResult(glucoseMgDl: glucoseMgDl, i1: i1, i2: i2)
     }
@@ -1317,8 +1448,9 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
         // --- Post-BOND Command Response Dispatch ---
         // Once we have a session key, F002 notifications may be responses to commands
-        // we sent (GET_DEVICE_INFO, GET_START_TIME, history pages, etc.).
-        if vendorBondDecrypted && !f002CommandQueue.isEmpty {
+        // we sent (GET_DEVICE_INFO, GET_START_TIME, history pages, etc.),
+        // or unsolicited push notifications (AUTO_UPDATE_CALIBRATION, etc.).
+        if vendorBondDecrypted {
             if dispatchF002Response(data) {
                 return
             }
@@ -1546,6 +1678,32 @@ final class AiDexSensorManager: NSObject, ObservableObject {
             }
         }
 
+        // --- Unsolicited Push Notifications ---
+        // AUTO_UPDATE_CALIBRATION: sensor pushes calibration data without a request.
+        // The wire opcode is unknown (not captured in HCI traces), so we try to detect
+        // it by checking if the decrypted data looks like a calibration payload:
+        // valid CRC, size >= 12 (opcode + status + startIndex_u16 + at least 1x8-byte record),
+        // and the echoOpcode doesn't match any known command we'd send.
+        if decrypted.count >= 12 && AiDexCRC16.validateResponse(decrypted) {
+            let echoOpcode = decrypted[0]
+            let knownCommandOpcodes: Set<UInt8> = [
+                AiDexF002Opcode.postBondConfig, AiDexF002Opcode.getStartTime,
+                AiDexF002Opcode.setNewSensor, AiDexF002Opcode.getDeviceInfo,
+                AiDexF002Opcode.getHistoryRange, AiDexF002Opcode.getHistoriesRaw,
+                AiDexF002Opcode.getHistories, AiDexF002Opcode.setCalibration,
+                AiDexF002Opcode.getCalibrationRange, AiDexF002Opcode.getCalibration,
+                AiDexF002Opcode.setConfig34, AiDexF002Opcode.setConfig35,
+                AiDexF002Opcode.reset, AiDexF002Opcode.shelfMode,
+                AiDexF002Opcode.deleteBond, AiDexF002Opcode.clearStorage,
+            ]
+            if !knownCommandOpcodes.contains(echoOpcode) {
+                // Could be AUTO_UPDATE_CALIBRATION — try to parse as calibration data
+                dlog("[AIDEX] Unsolicited F002 push (opcode=0x\(String(echoOpcode, radix: 16))): attempting calibration parse")
+                handleAutoUpdateCalibration(decrypted)
+                return true
+            }
+        }
+
         return false
     }
 
@@ -1593,8 +1751,22 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     private func sendGetStartTime() {
         let cmd = AiDexCRC16.makeCommand(AiDexF002Opcode.getStartTime)
         sendEncryptedF002Command(cmd, label: "GET_START_TIME") { [weak self] response in
-            self?.handleStartTimeResponse(response)
-            self?.sendGetHistoryRange()
+            guard let self = self else { return }
+            let isActivated = self.handleStartTimeResponse(response)
+
+            if isActivated {
+                // Sensor has a valid start time — proceed with history fetch
+                self.sendGetHistoryRange()
+            } else if !self.newSensorAttempted {
+                // Sensor not activated — auto-activate (once per connection)
+                self.newSensorAttempted = true
+                dlog("[AIDEX] Auto-activating sensor via SET_NEW_SENSOR")
+                self.sendStartNewSensor()
+            } else {
+                // Already tried activation this connection — proceed anyway
+                dlog("[AIDEX] GET_START_TIME still zeros after activation attempt — proceeding with data flow")
+                self.sendGetHistoryRange()
+            }
         }
     }
 
@@ -1612,6 +1784,13 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
     /// Sensor start time offset (minutes) from GET_START_TIME response.
     private var sensorCurrentOffset: UInt16?
+
+    /// Guard: only attempt auto-activation once per connection cycle (matching Android vendorNewSensorAttempted).
+    private var newSensorAttempted: Bool = false
+
+    /// End of warmup period after sensor activation. During warmup (typically 10 minutes),
+    /// glucose readings are noisy/zero and should not be delivered to the UI.
+    private var warmupEndTime: Date?
 
     /// History range from GET_HISTORY_RANGE response.
     private var historyBriefStart: UInt16?
@@ -1638,6 +1817,20 @@ final class AiDexSensorManager: NSObject, ObservableObject {
     private var estimatedCalibrationDelta: Float = 0.0
     /// Whether we have a valid calibration delta from history data.
     private var hasCalibrationDelta: Bool = false
+
+    // MARK: Calibration State (Hardware)
+    /// Calibration records received from the sensor hardware.
+    private var calibrationRecords: [AiDexCalibrationRecord] = []
+    /// Start index of sensor's calibration record range.
+    private var calibrationRangeStart: UInt16 = 0
+    /// Newest index of sensor's calibration record range.
+    private var calibrationNewestIndex: UInt16 = 0
+    /// Whether we're currently downloading calibration records.
+    private var calibrationDownloading: Bool = false
+
+    /// Callback for calibration records received from the sensor.
+    /// Called when calibration records are parsed (from GET_CALIBRATION or AUTO_UPDATE_CALIBRATION).
+    var onCalibrationRecords: (([AiDexCalibrationRecord], String) -> Void)?
 
     /// Parse GET_DEVICE_INFO (0x21) response.
     ///
@@ -1696,12 +1889,22 @@ final class AiDexSensorManager: NSObject, ObservableObject {
 
     /// Parse GET_START_TIME (0x11) response.
     ///
-    /// Format: `[0x11, 0x01, currentOffset_u16LE, 0x00, 0x00, ...6 unknown bytes..., CRC16_u16LE]`
+    /// Wire format: `[0x11, 0x01, currentOffset_u16LE, ...remaining bytes..., CRC16_u16LE]`
     /// Total: 14 bytes. currentOffset = minutes since sensor start.
-    private func handleStartTimeResponse(_ data: Data) {
+    ///
+    /// NOTE: The Android native lib (`libblecomm-lib.so`) repackages this wire response into an
+    /// AidexXDatetimeEntity before passing it to Kotlin. On the wire, bytes[2-3] are a u16 offset,
+    /// NOT a year field. The Android Kotlin code that parses [year_lo, year_hi, ...] operates on
+    /// already-repacked data, not the raw wire format.
+    ///
+    /// Detection of unactivated sensor: offset == 0 AND sensorActivationDate is invalid (year < 2020).
+    ///
+    /// Returns true if sensor is activated, false if needs activation.
+    @discardableResult
+    private func handleStartTimeResponse(_ data: Data) -> Bool {
         guard data.count >= 4 else {
             dlog("[AIDEX] GET_START_TIME response too short: \(data.count) bytes")
-            return
+            return true  // Don't attempt activation on parse failure
         }
 
         let currentOffset = UInt16(data[2]) | (UInt16(data[3]) << 8)
@@ -1711,15 +1914,45 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         let mins = currentOffset % 60
         dlog("[AIDEX] GET_START_TIME: currentOffset = \(currentOffset) minutes (\(hours)h \(mins)m)")
 
+        // Log remaining bytes for analysis
+        if data.count > 4 {
+            let remaining = data[4..<min(data.count, data.count - 2)]  // Exclude CRC16
+            dlog("[AIDEX] GET_START_TIME: remaining bytes: \(AiDexParser.hexString(Data(remaining)))")
+        }
+
+        // Detect unactivated sensor: offset == 0 AND activation date is invalid.
+        // GET_DEVICE_INFO (which runs before this) sets sensorActivationDate.
+        // If it parsed year=0, the Calendar produces a garbage date (year -1 or similar).
+        if currentOffset == 0 {
+            let activationDateValid: Bool
+            if let actDate = sensorActivationDate {
+                let year = Calendar.current.component(.year, from: actDate)
+                activationDateValid = year >= 2020 && year <= 2040
+            } else {
+                activationDateValid = false
+            }
+
+            if !activationDateValid {
+                dlog("[AIDEX] GET_START_TIME: offset=0 with no valid activation date — sensor NOT activated")
+                needsActivation = true
+                return false
+            } else {
+                dlog("[AIDEX] GET_START_TIME: offset=0 but activation date is valid — sensor just started (warmup?)")
+            }
+        }
+
+        needsActivation = false
+
         // Calculate sensor start time from activation date
         if let activationDate = sensorActivationDate {
-            let startDate = activationDate
             let elapsed = TimeInterval(currentOffset) * 60.0
             let now = Date()
-            let expectedNow = startDate.addingTimeInterval(elapsed)
+            let expectedNow = activationDate.addingTimeInterval(elapsed)
             let drift = now.timeIntervalSince(expectedNow)
-            dlog("[AIDEX] Sensor start: \(startDate), elapsed: \(currentOffset)min, clock drift: \(String(format: "%.1f", drift))s")
+            dlog("[AIDEX] Sensor start: \(activationDate), elapsed: \(currentOffset)min, clock drift: \(String(format: "%.1f", drift))s")
         }
+
+        return true
     }
 
     /// Parse GET_HISTORY_RANGE (0x22) response.
@@ -2088,6 +2321,9 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         computeCalibrationDelta(briefDict: briefGlucoseDict, rawDict: rawDict, allOffsets: allOffsets)
 
         onHistoryReadings?(readings)
+
+        // After history is complete, fetch calibration records from the sensor
+        sendGetCalibrationRange()
     }
 
     /// Compute the estimated factory calibration delta from recent history data.
@@ -2129,6 +2365,212 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         let oldestSample = recentOffsets.first!
         let newestSample = recentOffsets.last!
         dlog("[AIDEX] Calibration delta estimated: \(String(format: "%+.1f", avgDelta)) mg/dL (from \(recentOffsets.count) entries, offsets \(oldestSample)...\(newestSample))")
+    }
+
+    // MARK: - Hardware Calibration (GET/SET/AUTO_UPDATE)
+
+    /// Send GET_CALIBRATION_RANGE (0x26) to query the sensor's calibration record index range.
+    ///
+    /// Response: [0x26, 0x01, calStart_u16LE, calNewest_u16LE, CRC16]
+    /// On success, triggers paginated GET_CALIBRATION requests for each index.
+    func sendGetCalibrationRange() {
+        let cmd = AiDexCRC16.makeCommand(AiDexF002Opcode.getCalibrationRange)
+        sendEncryptedF002Command(cmd, label: "GET_CALIBRATION_RANGE") { [weak self] response in
+            self?.handleCalibrationRangeResponse(response)
+        }
+    }
+
+    /// Handle GET_CALIBRATION_RANGE response.
+    ///
+    /// Response payload (after echo opcode + status): [calStart_u16LE, calNewest_u16LE]
+    private func handleCalibrationRangeResponse(_ data: Data) {
+        guard data.count >= 6 else {
+            dlog("[AIDEX] GET_CALIBRATION_RANGE response too short: \(data.count) bytes")
+            return
+        }
+
+        let calStart = UInt16(data[2]) | (UInt16(data[3]) << 8)
+        let calNewest = UInt16(data[4]) | (UInt16(data[5]) << 8)
+
+        calibrationRangeStart = calStart
+        calibrationNewestIndex = calNewest
+
+        dlog("[AIDEX] GET_CALIBRATION_RANGE: start=\(calStart), newest=\(calNewest)")
+
+        guard calNewest > 0 && calStart <= calNewest else {
+            dlog("[AIDEX] No calibration records available (start=\(calStart), newest=\(calNewest))")
+            return
+        }
+
+        // Fetch all calibration records
+        calibrationDownloading = true
+        sendGetCalibration(index: calStart, through: calNewest)
+    }
+
+    /// Send GET_CALIBRATION (0x27) for a specific index, chaining through `lastIndex`.
+    ///
+    /// Wire: [0x27, index_lo, index_hi, CRC16_lo, CRC16_hi]
+    private func sendGetCalibration(index: UInt16, through lastIndex: UInt16) {
+        let cmd = AiDexCRC16.makeCommandWithU16(AiDexF002Opcode.getCalibration, param: index)
+        sendEncryptedF002Command(cmd, label: "GET_CALIBRATION[\(index)]") { [weak self] response in
+            guard let self = self else { return }
+            self.handleCalibrationResponse(response)
+
+            // Chain to next index if needed
+            let nextIndex = index + 1
+            if nextIndex <= lastIndex {
+                // Small delay between requests (matching Android's Thread.sleep(100))
+                let gen = self.connectionGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    guard let self = self, self.connectionGeneration == gen else { return }
+                    self.sendGetCalibration(index: nextIndex, through: lastIndex)
+                }
+            } else {
+                self.calibrationDownloading = false
+                dlog("[AIDEX] Calibration download complete: \(self.calibrationRecords.count) records")
+            }
+        }
+    }
+
+    /// Handle GET_CALIBRATION response — parse calibration record(s) and merge.
+    ///
+    /// Uses the existing `AiDexParser.parseCalibrationResponse()` which expects
+    /// the payload starting at startIndex (bytes after echo opcode + status).
+    private func handleCalibrationResponse(_ data: Data) {
+        guard data.count >= 4 else {
+            dlog("[AIDEX] GET_CALIBRATION response too short: \(data.count) bytes")
+            return
+        }
+
+        let statusByte = data[1]
+        guard statusByte == 0x01 else {
+            dlog("[AIDEX] GET_CALIBRATION response: status=0x\(String(statusByte, radix: 16)) (not success)")
+            return
+        }
+
+        // Strip echo opcode (1 byte) + status (1 byte) + strip CRC (2 bytes) → payload
+        guard data.count > 4 else {
+            dlog("[AIDEX] GET_CALIBRATION response: no payload after header/CRC")
+            return
+        }
+        let payloadEnd = data.count - 2  // strip CRC16
+        let payload = data.subdata(in: 2..<payloadEnd)
+
+        let newRecords = AiDexParser.parseCalibrationResponse(payload)
+        guard !newRecords.isEmpty else {
+            dlog("[AIDEX] GET_CALIBRATION: no records parsed from \(payload.count) bytes")
+            return
+        }
+
+        mergeCalibrationRecords(newRecords)
+    }
+
+    /// Merge new calibration records into the local list, deduplicating by index.
+    private func mergeCalibrationRecords(_ newRecords: [AiDexCalibrationRecord]) {
+        for rec in newRecords {
+            calibrationRecords.removeAll { $0.index == rec.index }
+            calibrationRecords.append(rec)
+        }
+        calibrationRecords.sort { $0.index < $1.index }
+
+        // Log and deliver to callback
+        for rec in newRecords {
+            let valid = isValidCalibrationRecord(rec)
+            dlog("[AIDEX] CALIBRATION: index=\(rec.index) glucose=\(rec.referenceGlucoseMgDl)mg/dL offset=\(rec.timeOffsetMinutes)min cf=\(String(format: "%.2f", rec.calibrationFactor)) calOffset=\(String(format: "%.2f", rec.calibrationOffset)) valid=\(valid)")
+        }
+
+        onCalibrationRecords?(calibrationRecords, sensorSerial)
+    }
+
+    /// Validate a calibration record (matching Android's validation logic).
+    private func isValidCalibrationRecord(_ record: AiDexCalibrationRecord) -> Bool {
+        let maxOffsetDays: UInt16 = 21
+        let maxOffsetMinutes = maxOffsetDays * 24 * 60
+        return record.timeOffsetMinutes > 0
+            && record.timeOffsetMinutes <= maxOffsetMinutes
+            && record.referenceGlucoseMgDl >= 30
+            && record.referenceGlucoseMgDl <= 500
+    }
+
+    /// Send SET_CALIBRATION (0x25) — send a blood glucose reference to the sensor.
+    ///
+    /// Wire: [0x25, glucose_lo, glucose_hi, offset_lo, offset_hi, CRC16_lo, CRC16_hi]
+    ///
+    /// - Parameter glucoseMgDl: Blood glucose reference value in mg/dL (e.g., from finger-stick)
+    /// - Returns: true if the command was sent
+    @discardableResult
+    func sendSetCalibration(glucoseMgDl: Int) -> Bool {
+        guard let currentOffset = sensorCurrentOffset, currentOffset > 0 else {
+            dlog("[AIDEX] Cannot send calibration: no current sensor offset available")
+            return false
+        }
+
+        guard glucoseMgDl >= 30 && glucoseMgDl <= 500 else {
+            dlog("[AIDEX] Cannot send calibration: glucose \(glucoseMgDl) out of range (30-500)")
+            return false
+        }
+
+        let glucoseU16 = UInt16(glucoseMgDl)
+        // Wire format: [0x25, offset_lo, offset_hi, glucose_lo, glucose_hi, CRC16]
+        // Confirmed by ARM64 disassembly of AidexXController::calibration() at 0x5a254
+        let cmd = AiDexCRC16.makeCommand(
+            AiDexF002Opcode.setCalibration,
+            UInt8(currentOffset & 0xFF),
+            UInt8((currentOffset >> 8) & 0xFF),
+            UInt8(glucoseU16 & 0xFF),
+            UInt8((glucoseU16 >> 8) & 0xFF)
+        )
+
+        dlog("[AIDEX] Sending SET_CALIBRATION: glucose=\(glucoseMgDl)mg/dL, offset=\(currentOffset)min")
+        sendEncryptedF002Command(cmd, label: "SET_CALIBRATION") { [weak self] response in
+            self?.handleSetCalibrationResponse(response)
+        }
+        return true
+    }
+
+    /// Handle SET_CALIBRATION response.
+    private func handleSetCalibrationResponse(_ data: Data) {
+        guard data.count >= 2 else {
+            dlog("[AIDEX] SET_CALIBRATION response too short: \(data.count) bytes")
+            return
+        }
+
+        let statusByte = data[1]
+        if statusByte == 0x01 {
+            dlog("[AIDEX] SET_CALIBRATION: SUCCESS — refreshing calibration data")
+            // Refresh calibration list to include the new calibration
+            sendGetCalibrationRange()
+        } else {
+            dlog("[AIDEX] SET_CALIBRATION: FAILED (status=0x\(String(statusByte, radix: 16)))")
+        }
+    }
+
+    /// Handle AUTO_UPDATE_CALIBRATION push notification from sensor.
+    ///
+    /// The sensor pushes this when its internal calibration state changes.
+    /// Same payload format as GET_CALIBRATION response.
+    func handleAutoUpdateCalibration(_ data: Data) {
+        guard data.count >= 4 else {
+            dlog("[AIDEX] AUTO_UPDATE_CALIBRATION too short: \(data.count) bytes")
+            return
+        }
+
+        // Strip echo opcode + status + CRC (same as GET_CALIBRATION)
+        let payloadEnd = data.count - 2
+        guard payloadEnd > 2 else {
+            dlog("[AIDEX] AUTO_UPDATE_CALIBRATION: no payload")
+            return
+        }
+        let payload = data.subdata(in: 2..<payloadEnd)
+
+        let newRecords = AiDexParser.parseCalibrationResponse(payload)
+        guard !newRecords.isEmpty else {
+            dlog("[AIDEX] AUTO_UPDATE_CALIBRATION: no records parsed")
+            return
+        }
+
+        dlog("[AIDEX] AUTO_UPDATE_CALIBRATION: received \(newRecords.count) record(s)")
+        mergeCalibrationRecords(newRecords)
     }
 
     // MARK: - Private: FF31 Vendor Handling
@@ -3003,6 +3445,9 @@ extension AiDexSensorManager: CBPeripheralDelegate {
 
         case AiDexUUID.cgmMeasurement:
             handle2AA7Notification(data)
+
+        case AiDexUUID.cgmSpecificOps:
+            dlog("[AIDEX] 2AAC indication (\(data.count) bytes): \(AiDexParser.hexString(data))")
 
         case AiDexUUID.cgmFeature, AiDexUUID.cgmStatus,
              AiDexUUID.cgmSessionStartTime, AiDexUUID.cgmSessionRunTime,

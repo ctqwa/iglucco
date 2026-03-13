@@ -108,6 +108,10 @@ final class BLEManager: NSObject, ObservableObject {
     /// Called when a sensor is forgotten/unbonded and should be marked as expired in the repository.
     var onSensorDeactivated: ((String) -> Void)?
 
+    /// Called when calibration records are received from the sensor hardware.
+    /// Parameters: array of calibration records, sensor serial
+    var onCalibrationRecords: (([AiDexCalibrationRecord], String) -> Void)?
+
     // MARK: Sensor-Specific Managers
 
     /// AiDex sensor manager — handles the full AiDex protocol
@@ -133,6 +137,10 @@ final class BLEManager: NSObject, ObservableObject {
     /// Flag: AiDex manager requested a disconnect-reconnect to force link encryption.
     /// Set true when the callback fires, checked in `didDisconnectPeripheral`.
     private var needsEncryptionReconnect = false
+
+    /// Flag: sensor reset in progress — on disconnect, remove bond and auto-reconnect
+    /// instead of forgetting the sensor.
+    private var pendingResetReconnect = false
 
     // MARK: Init
 
@@ -172,6 +180,10 @@ final class BLEManager: NSObject, ObservableObject {
 
         aidexManager.onHistoryReadings = { [weak self] readings in
             self?.onHistoryReadings?(readings)
+        }
+
+        aidexManager.onCalibrationRecords = { [weak self] records, serial in
+            self?.onCalibrationRecords?(records, serial)
         }
 
         aidexManager.lookupPersistedSensor = { [weak self] serial in
@@ -347,6 +359,25 @@ final class BLEManager: NSObject, ObservableObject {
         }
 
         dlog("BLE: Sensor forgotten. User should also remove bond in System Settings > Bluetooth.")
+    }
+
+    /// Prepare for a sensor reset — set flag so that on disconnect, we remove the
+    /// stale SMP bond and auto-reconnect instead of forgetting the sensor.
+    func prepareForReset() {
+        pendingResetReconnect = true
+        dlog("BLE: prepareForReset — will auto-reconnect after sensor reboots")
+    }
+
+    /// Send a blood glucose calibration value to the connected AiDex sensor.
+    /// - Parameter glucoseMgDl: Blood glucose reference in mg/dL (30-500)
+    /// - Returns: true if the command was sent
+    @discardableResult
+    func sendSetCalibration(glucoseMgDl: Int) -> Bool {
+        guard connectedSensorType == .aidex else {
+            dlog("BLE: sendSetCalibration — not connected to AiDex sensor")
+            return false
+        }
+        return aidexManager.sendSetCalibration(glucoseMgDl: glucoseMgDl)
     }
 
     /// Forget the saved sensor AND remove the OS-level SMP bond.
@@ -1001,6 +1032,10 @@ extension BLEManager: CBCentralManagerDelegate {
         let isEncryptionReconnect = needsEncryptionReconnect
         needsEncryptionReconnect = false
 
+        // Check if this disconnect is due to a sensor reset (auto-reconnect needed)
+        let isResetReconnect = pendingResetReconnect
+        pendingResetReconnect = false
+
         // Clean up sensor-specific managers (skip if already detached by encryption reconnect)
         if connectedSensorType == .aidex && !isEncryptionReconnect {
             aidexManager.detach()
@@ -1023,7 +1058,7 @@ extension BLEManager: CBCentralManagerDelegate {
         connectedPeripheral = nil
         writeCharacteristic = nil
         notifyCharacteristic = nil
-        dlog("BLE: DISCONNECTED from \(peripheral.name ?? "unknown"): \(error?.localizedDescription ?? "clean")\(isEncryptionReconnect ? " (encryption reconnect)" : "")")
+        dlog("BLE: DISCONNECTED from \(peripheral.name ?? "unknown"): \(error?.localizedDescription ?? "clean")\(isEncryptionReconnect ? " (encryption reconnect)" : "")\(isResetReconnect ? " (reset reconnect)" : "")")
 
         if isEncryptionReconnect {
             // Immediately reconnect — CoreBluetooth should auto-encrypt using stored LTK
@@ -1035,6 +1070,19 @@ extension BLEManager: CBCentralManagerDelegate {
                 CBConnectPeripheralOptionNotifyOnConnectionKey: true,
                 CBConnectPeripheralOptionNotifyOnDisconnectionKey: true
             ])
+        } else if isResetReconnect {
+            // Sensor reset — remove stale SMP bond (sensor cleared its bond table),
+            // then auto-reconnect after a delay for the sensor to reboot.
+            dlog("BLE: ===== POST-RESET RECONNECT — removing stale bond, will reconnect in 5s =====")
+            #if os(macOS)
+            aidexManager.nuclearUnpair(peripheral, centralManager: centralManager)
+            #endif
+            connectedSensorType = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                guard let self = self else { return }
+                dlog("BLE: Attempting auto-reconnect after sensor reset...")
+                self.autoReconnect()
+            }
         } else if !isPairingDisconnect {
             scheduleReconnect()
         }

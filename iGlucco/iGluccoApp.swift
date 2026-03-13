@@ -232,6 +232,28 @@ struct iGluccoApp: App {
             }
         }
 
+        // Wire calibration records from sensor hardware → repository
+        bleManager.onCalibrationRecords = { (records: [AiDexCalibrationRecord], serial: String) in
+            Task { @MainActor in
+                guard let sensorStartDate = repo.lookupSensor(serial: serial)?.startDate else {
+                    dlog("[iGluccoApp] Cannot store calibration records: no sensor start date for \(serial)")
+                    return
+                }
+                for record in records {
+                    repo.storeSensorCalibration(
+                        sensorSerial: serial,
+                        calibrationIndex: record.index,
+                        timeOffsetMinutes: Int(record.timeOffsetMinutes),
+                        referenceGlucoseMgDl: Int(record.referenceGlucoseMgDl),
+                        cf: record.calibrationFactor,
+                        calibrationOffset: record.calibrationOffset,
+                        sensorStartDate: sensorStartDate
+                    )
+                }
+                dlog("[iGluccoApp] Stored \(records.count) calibration records from sensor \(serial)")
+            }
+        }
+
         // Wire signal loss detection
         setupSignalLossTimer()
     }

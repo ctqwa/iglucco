@@ -53,6 +53,14 @@ final class SensorViewModel: ObservableObject {
     @Published var showingPairingError: Bool = false
     @Published var pairingErrorMessage: String?
 
+    // MARK: - Published State: Calibration
+
+    @Published var calibrationRecords: [PersistedCalibration] = []
+    @Published var calibrationInputText: String = ""
+    @Published var calibrationSending: Bool = false
+    @Published var calibrationStatusMessage: String?
+    @Published var unit: GlucoseUnit = .mgdL
+
     // MARK: - Dependencies
 
     private let repository: GlucoseRepository
@@ -152,6 +160,10 @@ final class SensorViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .assign(to: &$chartShowDelta)
 
+        repository.$unit
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$unit)
+
         #if canImport(CoreNFC)
         // NFC state
         nfcManager.$sessionState
@@ -195,6 +207,7 @@ final class SensorViewModel: ObservableObject {
 
     func loadSensors() {
         repository.loadSensors()
+        loadCalibrations()
     }
 
     func selectSensor(_ sensor: SensorInfo) {
@@ -339,6 +352,56 @@ final class SensorViewModel: ObservableObject {
         repository.addSensor(info)
     }
 
+    // MARK: - Calibration
+
+    /// Load calibration records from the repository for the current sensor.
+    func loadCalibrations() {
+        calibrationRecords = repository.getCalibrations()
+    }
+
+    /// Send a blood glucose calibration to the connected sensor.
+    /// The value is parsed from `calibrationInputText` in the user's preferred unit,
+    /// then converted to mg/dL for the sensor protocol.
+    func sendCalibration() {
+        let trimmed = calibrationInputText.trimmingCharacters(in: .whitespaces)
+        guard let inputValue = Float(trimmed) else {
+            calibrationStatusMessage = "Enter a valid number"
+            return
+        }
+
+        // Convert to mg/dL if user is in mmol/L mode
+        let mgdl: Int
+        if unit == .mmolL {
+            mgdl = Int(round(inputValue * GlucoseUnit.conversionFactor))
+        } else {
+            mgdl = Int(round(inputValue))
+        }
+
+        guard mgdl >= 30 && mgdl <= 500 else {
+            if unit == .mmolL {
+                calibrationStatusMessage = "Enter a value between 1.7-27.8 mmol/L"
+            } else {
+                calibrationStatusMessage = "Enter a value between 30-500 mg/dL"
+            }
+            return
+        }
+
+        calibrationSending = true
+        calibrationStatusMessage = nil
+
+        let sent = bleManager.sendSetCalibration(glucoseMgDl: mgdl)
+        if sent {
+            let displayValue = unit == .mmolL
+                ? String(format: "%.1f mmol/L", inputValue)
+                : "\(mgdl) mg/dL"
+            calibrationStatusMessage = "Calibration sent: \(displayValue)"
+            calibrationInputText = ""
+        } else {
+            calibrationStatusMessage = "Failed to send. Is sensor connected?"
+        }
+        calibrationSending = false
+    }
+
     // MARK: - Polling (for live updates)
 
     func startPolling() {
@@ -440,13 +503,14 @@ final class SensorViewModel: ObservableObject {
             return
         }
 
+        // Set flag BEFORE sending reset — the sensor may disconnect immediately
+        // after receiving the RESET command, and didDisconnectPeripheral needs to know
+        // this was an intentional reset so it can auto-reconnect.
+        bleManager.prepareForReset()
+
         let sent = bleManager.aidexManager.sendResetSensor()
         if sent {
-            dlog("SensorVM: RESET command sent to sensor")
-            // Disconnect after a brief delay — sensor will restart
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.bleManager.forgetSensor()
-            }
+            dlog("SensorVM: RESET command sent — sensor will reboot and auto-reconnect")
         } else {
             showError("Could not send reset command. Make sure the sensor is connected.")
         }

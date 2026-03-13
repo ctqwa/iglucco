@@ -67,6 +67,44 @@ struct SensorsView: View {
                     }
                 }
 
+                // Calibration section — shown when connected to a sensor
+                if viewModel.isConnected {
+                    Section("Calibration") {
+                        // Input field + send button
+                        HStack {
+                            TextField("Blood glucose (\(viewModel.unit.label))", text: $viewModel.calibrationInputText)
+                                .textFieldStyle(.roundedBorder)
+                                #if os(macOS)
+                                .frame(maxWidth: 200)
+                                #endif
+
+                            Button {
+                                viewModel.sendCalibration()
+                            } label: {
+                                Label("Send", systemImage: "arrow.up.circle.fill")
+                            }
+                            .disabled(viewModel.calibrationSending || viewModel.calibrationInputText.isEmpty)
+                        }
+
+                        if let status = viewModel.calibrationStatusMessage {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(status.contains("Failed") ? .red : .green)
+                        }
+
+                        // Stored calibration records
+                        if !viewModel.calibrationRecords.isEmpty {
+                            ForEach(viewModel.calibrationRecords, id: \.timestamp) { cal in
+                                calibrationRow(cal)
+                            }
+                        } else {
+                            Text("No calibration records")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+
                 // Connection section
                 Section("Connection") {
                     connectionStatusRow
@@ -349,6 +387,11 @@ struct SensorsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                } else if sensor.status == .warmingUp {
+                    let elapsed = Int(Date().timeIntervalSince(sensor.startDate) / 60)
+                    Text("Warming up (\(elapsed) min elapsed)")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
                 }
             }
 
@@ -555,6 +598,50 @@ struct SensorsView: View {
                     .fill(i <= bars ? Color.accentColor : Color.gray.opacity(0.3))
                     #endif
                     .frame(width: 3, height: CGFloat(i) * 4)
+            }
+        }
+    }
+
+    private func calibrationRow(_ cal: PersistedCalibration) -> some View {
+        let displayValue = viewModel.unit.convert(cal.referenceValue)
+        let displayText = viewModel.unit.format(displayValue) + " " + viewModel.unit.label
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(displayText)
+                    .font(.subheadline.weight(.medium))
+
+                if cal.isFromSensor {
+                    Text("#\(cal.calibrationIndex)")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.2))
+                        .foregroundStyle(.blue)
+                        .clipShape(Capsule())
+                }
+
+                Spacer()
+
+                Text(cal.timestamp, style: .relative)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if cal.isFromSensor {
+                HStack(spacing: 12) {
+                    Text("CF: \(cal.cf, specifier: "%.2f")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Offset: \(cal.calibrationOffset, specifier: "%.2f")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if cal.timeOffsetMinutes > 0 {
+                        Text("@\(cal.timeOffsetMinutes)min")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
             }
         }
     }
