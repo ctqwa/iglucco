@@ -23,7 +23,7 @@ enum SensorServiceUUID {
     static let dexcomService = CBUUID(string: "F8083532-849E-531C-C594-30F1F86A4EA5")
 
     // SiBionics
-    static let sibionicsService = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E") // Nordic UART
+    static let sibionicsService = CBUUID(string: "0000FF30-0000-1000-8000-00805F9B34FB")
 
     // AiDex — correct UUIDs from reverse-engineered protocol
     static let aidexPrimaryService = CBUUID(string: "0000F000-0000-1000-8000-00805F9B34FB")
@@ -121,6 +121,9 @@ final class BLEManager: NSObject, ObservableObject {
     /// AiDex sensor manager — handles the full AiDex protocol
     let aidexManager = AiDexSensorManager()
 
+    /// SiBionics sensor manager — handles the SiBionics protocol (RC4-encrypted, FF30 service)
+    let sibionicsManager = SiBionicsSensorManager()
+
     // MARK: Private
 
     private var centralManager: CBCentralManager!
@@ -157,6 +160,9 @@ final class BLEManager: NSObject, ObservableObject {
 
         // Wire up AiDex callbacks
         setupAiDexCallbacks()
+
+        // Wire up SiBionics callbacks
+        setupSiBionicsCallbacks()
     }
 
     // MARK: - AiDex Callback Wiring
@@ -218,6 +224,33 @@ final class BLEManager: NSObject, ObservableObject {
             // forces the unbonded handshake plan. After vendor DELETE_BOND, we want the
             // vendor-native path (vendorDeleteBondCompleted is already set by AiDexSensorManager).
             self.performVendorDeleteBondReconnect()
+        }
+    }
+
+    // MARK: - SiBionics Callback Wiring
+
+    private func setupSiBionicsCallbacks() {
+        sibionicsManager.onGlucoseReading = { [weak self] glucoseMgDl, rawValue, i1, i2, sensorGlucose, serial in
+            guard let self = self else { return }
+            // Forward to the unified callback — SiBionics doesn't provide rate directly
+            self.onGlucoseReading?(glucoseMgDl, rawValue, i1, i2, sensorGlucose, nil, serial)
+        }
+
+        sibionicsManager.onSensorInfo = { [weak self] sensorInfo in
+            self?.onSensorInfo?(sensorInfo)
+        }
+
+        sibionicsManager.onError = { [weak self] errorMessage in
+            self?.logger.error("SiBionics error: \(errorMessage)")
+            // Don't disconnect on protocol errors — the sensor may recover
+        }
+
+        sibionicsManager.onHistoryReadings = { [weak self] readings in
+            self?.onHistoryReadings?(readings)
+        }
+
+        sibionicsManager.lookupPersistedSensor = { [weak self] serial in
+            self?.lookupPersistedSensor?(serial)
         }
     }
 
@@ -290,7 +323,16 @@ final class BLEManager: NSObject, ObservableObject {
 
         connectionState = .connecting
         connectedSensorType = device.sensorType
-        sensorSerial = AiDexSerialCrypto.stripPrefix(device.name)
+
+        // Derive sensor serial from device name
+        // AiDex: strip "AiDEX X-" prefix → serial
+        // SiBionics: device name IS the serial (e.g., "P225043JMV")
+        // Others: use full name as serial
+        if device.sensorType == .aidex {
+            sensorSerial = AiDexSerialCrypto.stripPrefix(device.name)
+        } else {
+            sensorSerial = device.name
+        }
         targetPeripheralID = device.id
 
         // Hold a strong reference and set delegate
@@ -310,6 +352,8 @@ final class BLEManager: NSObject, ObservableObject {
         // Detach sensor-specific managers
         if connectedSensorType == .aidex {
             aidexManager.detach()
+        } else if connectedSensorType == .sibionics {
+            sibionicsManager.detach()
         }
 
         if let peripheral = connectedPeripheral {
@@ -335,6 +379,8 @@ final class BLEManager: NSObject, ObservableObject {
         // Disconnect first
         if connectedSensorType == .aidex {
             aidexManager.detach()
+        } else if connectedSensorType == .sibionics {
+            sibionicsManager.detach()
         }
         if let peripheral = connectedPeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
@@ -647,6 +693,11 @@ final class BLEManager: NSObject, ObservableObject {
             return .aidex
         }
 
+        // Fallback: identify SiBionics by device name pattern
+        if SiBionicsSensorManager.isSiBionicsDevice(name: name) {
+            return .sibionics
+        }
+
         return nil
     }
 
@@ -705,14 +756,16 @@ final class BLEManager: NSObject, ObservableObject {
             // AiDex data is handled by AiDexSensorManager's own delegate methods
             // This path should not be reached for AiDex — log if it does
             logger.warning("AiDex data routed through generic handler — should use AiDexSensorManager")
+        case .sibionics:
+            // SiBionics data is handled by SiBionicsSensorManager's own delegate methods
+            // This path should not be reached for SiBionics — log if it does
+            logger.warning("SiBionics data routed through generic handler — should use SiBionicsSensorManager")
         case .libre3:
             parseLibre3Data(data)
         case .libre2:
             parseLibre2Data(data)
         case .dexcomG7:
             parseDexcomData(data)
-        case .sibionics:
-            parseSiBionicsData(data)
         case .accuChek:
             parseAccuChekData(data)
         default:
@@ -758,17 +811,6 @@ final class BLEManager: NSObject, ObservableObject {
 
         if valueMgdl > 20 && valueMgdl < 500 {
             onGlucoseReading?(valueMgdl, valueMgdl, 0, 0, 0, rate, sensorSerial)
-        }
-    }
-
-    private func parseSiBionicsData(_ data: Data) {
-        guard data.count >= 4 else { return }
-
-        let valueMgdl = Float(UInt16(data[0]) | (UInt16(data[1]) << 8)) / 10.0
-        let rawMgdl = Float(UInt16(data[2]) | (UInt16(data[3]) << 8)) / 10.0
-
-        if valueMgdl > 2 && valueMgdl < 500 {
-            onGlucoseReading?(valueMgdl, rawMgdl, 0, 0, 0, nil, sensorSerial)
         }
     }
 
@@ -1094,6 +1136,11 @@ extension BLEManager: CBCentralManagerDelegate {
             // AiDex: delegate everything to AiDexSensorManager
             // It will handle service discovery, handshake, and data parsing
             aidexManager.attach(peripheral: peripheral, serial: sensorSerial, centralManager: centralManager)
+        } else if connectedSensorType == .sibionics {
+            dlog("BLE: delegating to SiBionicsSensorManager")
+            // SiBionics: delegate everything to SiBionicsSensorManager
+            // It will handle service discovery, handshake, and data parsing
+            sibionicsManager.attach(peripheral: peripheral, serial: sensorSerial, centralManager: centralManager)
         } else {
             // Generic path: discover all advertised services
             peripheral.delegate = self
@@ -1169,6 +1216,8 @@ extension BLEManager: CBCentralManagerDelegate {
         // Clean up sensor-specific managers (skip if already detached by encryption reconnect)
         if connectedSensorType == .aidex && !isEncryptionReconnect {
             aidexManager.detach()
+        } else if connectedSensorType == .sibionics {
+            sibionicsManager.detach()
         }
 
         // Check if the disconnect was due to a pairing issue
@@ -1240,6 +1289,8 @@ extension BLEManager: CBCentralManagerDelegate {
 
                         if sensorType == .aidex {
                             aidexManager.attach(peripheral: peripheral, serial: sensorSerial, centralManager: centralManager)
+                        } else if sensorType == .sibionics {
+                            sibionicsManager.attach(peripheral: peripheral, serial: sensorSerial, centralManager: centralManager)
                         } else {
                             peripheral.delegate = self
                         }
@@ -1259,8 +1310,8 @@ extension BLEManager: CBCentralManagerDelegate {
 
 extension BLEManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        // AiDex has its own delegate — this handles generic sensors only
-        if connectedSensorType == .aidex { return }
+        // AiDex and SiBionics have their own delegates — this handles generic sensors only
+        if connectedSensorType == .aidex || connectedSensorType == .sibionics { return }
 
         guard let services = peripheral.services else { return }
 
@@ -1270,7 +1321,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        if connectedSensorType == .aidex { return }
+        if connectedSensorType == .aidex || connectedSensorType == .sibionics { return }
 
         guard let characteristics = service.characteristics else { return }
 
@@ -1294,14 +1345,14 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
-        // AiDex data is handled by its own delegate (AiDexSensorManager is the peripheral delegate)
-        if connectedSensorType == .aidex { return }
+        // AiDex/SiBionics data is handled by their own delegates (sensor manager is the peripheral delegate)
+        if connectedSensorType == .aidex || connectedSensorType == .sibionics { return }
 
         handleReceivedData(data, from: characteristic)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        if connectedSensorType == .aidex { return }
+        if connectedSensorType == .aidex || connectedSensorType == .sibionics { return }
 
         if let error = error {
             logger.error("Notification state error for \(characteristic.uuid): \(error.localizedDescription)")
@@ -1309,7 +1360,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        if connectedSensorType == .aidex { return }
+        if connectedSensorType == .aidex || connectedSensorType == .sibionics { return }
 
         if let error = error {
             logger.error("Write failed for \(characteristic.uuid): \(error.localizedDescription)")

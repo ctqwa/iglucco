@@ -26,6 +26,7 @@
 		71454E08DE3B303846C26F1E /* GlucoseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 023A1FD2F40FEBB5B885421F /* GlucoseStore.swift */; };
 		7A2A6D5201FF17D27FDCC0F5 /* GlucoseRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 570AECD4B71E9F9B6A8B62EA /* GlucoseRepository.swift */; };
 		7CBC67273C2ECD07DF9BDEB1 /* AiDexProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BE345DA65F39084DAAEC67C /* AiDexProtocol.swift */; };
+		80781D0BC46BC10D7C476F54 /* SiBionicsSensorManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF2B3FCC6D4937A30F65A04B /* SiBionicsSensorManager.swift */; };
 		857466CDBA8222FD30D6ECA4 /* GlucoseValueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43525EE2F7C6421EE5A618D2 /* GlucoseValueView.swift */; };
 		862FC6E6117F174C5F115F70 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 739666CBEF042824464556B8 /* Assets.xcassets */; };
 		867F64806269841A1E89E7FF /* SensorViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE370F853216C18DEC300CCC /* SensorViewModel.swift */; };
@@ -39,6 +40,8 @@
 		A89752CABBB227D2735FCDFF /* NFCManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F400290B31CBC5A8E7B440FF /* NFCManager.swift */; };
 		AB46C74CE614C57A3A8E0930 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 739666CBEF042824464556B8 /* Assets.xcassets */; };
 		AD5F20464717A462B55ED059 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76566A546FFBEA7F69B6A9A9 /* DashboardView.swift */; };
+		B5C475EEC0B0F9D943BE8F8E /* SiBionicsSensorManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF2B3FCC6D4937A30F65A04B /* SiBionicsSensorManager.swift */; };
+		BC21219A6E6CB37A76351350 /* SiBionicsProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2BC698C54E3D0782BE2B2B5 /* SiBionicsProtocol.swift */; };
 		BC5B1B30F4F112DACD901553 /* iGluccoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030448F1A074CD05F5E01C3C /* iGluccoApp.swift */; };
 		BDB5F1A715A735C5DE495D72 /* AiDexSensorManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468A05F4AE100138E34997AA /* AiDexSensorManager.swift */; };
 		C2777EB02E91E63480349781 /* StatsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */; };
@@ -56,6 +59,7 @@
 		E47B64935069E0849E8086A2 /* AlertManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2686469AF7500B2468D46A0D /* AlertManager.swift */; };
 		E945AD10CA944ECE10206D0D /* NFCManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F400290B31CBC5A8E7B440FF /* NFCManager.swift */; };
 		EF37681182D4E138B5EC17B0 /* StatsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */; };
+		F0716611684AE60ED1897834 /* SiBionicsProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2BC698C54E3D0782BE2B2B5 /* SiBionicsProtocol.swift */; };
 		F5EDEB690546AD0007DCA5FE /* GlucoseChartView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */; };
 		F71D0B7E0423E27EDFF3245A /* AlertManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2686469AF7500B2468D46A0D /* AlertManager.swift */; };
 		FFD58C1D22E9D7A2D93FF2AF /* iGluccoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030448F1A074CD05F5E01C3C /* iGluccoApp.swift */; };
@@ -81,8 +85,10 @@
 		745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsViewModel.swift; sourceTree = "<group>"; };
 		76566A546FFBEA7F69B6A9A9 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		80DDFF6FCF9008E2CCCE04A6 /* AlertModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertModels.swift; sourceTree = "<group>"; };
+		A2BC698C54E3D0782BE2B2B5 /* SiBionicsProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiBionicsProtocol.swift; sourceTree = "<group>"; };
 		AE370F853216C18DEC300CCC /* SensorViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorViewModel.swift; sourceTree = "<group>"; };
 		BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseChartView.swift; sourceTree = "<group>"; };
+		BF2B3FCC6D4937A30F65A04B /* SiBionicsSensorManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiBionicsSensorManager.swift; sourceTree = "<group>"; };
 		BF5B7915CB723304D4A20D34 /* StatsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsView.swift; sourceTree = "<group>"; };
 		CA80F076A24048C2D3DC1930 /* iGlucco.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = iGlucco.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D307F3D8FC307E8D358BBC9A /* SettingsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsViewModel.swift; sourceTree = "<group>"; };
@@ -122,6 +128,15 @@
 				C593D6B603633A33D673B60D /* Stats */,
 			);
 			path = Views;
+			sourceTree = "<group>";
+		};
+		31D753A00F93F7836FD01442 /* SiBionics */ = {
+			isa = PBXGroup;
+			children = (
+				A2BC698C54E3D0782BE2B2B5 /* SiBionicsProtocol.swift */,
+				BF2B3FCC6D4937A30F65A04B /* SiBionicsSensorManager.swift */,
+			);
+			path = SiBionics;
 			sourceTree = "<group>";
 		};
 		3D293EC3E84149F4D21FB800 /* AiDex */ = {
@@ -190,6 +205,7 @@
 			children = (
 				DF160BB8B434BFEA03BB70BB /* BLEManager.swift */,
 				3D293EC3E84149F4D21FB800 /* AiDex */,
+				31D753A00F93F7836FD01442 /* SiBionics */,
 			);
 			path = Bluetooth;
 			sourceTree = "<group>";
@@ -405,6 +421,8 @@
 				A626AF8BA79A7AAF3E948925 /* SensorsView.swift in Sources */,
 				D82B600C8A7ADE3931BE04A2 /* SettingsView.swift in Sources */,
 				6238638F1D7CC38144389FBD /* SettingsViewModel.swift in Sources */,
+				F0716611684AE60ED1897834 /* SiBionicsProtocol.swift in Sources */,
+				80781D0BC46BC10D7C476F54 /* SiBionicsSensorManager.swift in Sources */,
 				92CFEFF5AE55A726A7484262 /* StatsView.swift in Sources */,
 				EF37681182D4E138B5EC17B0 /* StatsViewModel.swift in Sources */,
 				FFD58C1D22E9D7A2D93FF2AF /* iGluccoApp.swift in Sources */,
@@ -437,6 +455,8 @@
 				3B06D0C1A1E6C2FC04AFA502 /* SensorsView.swift in Sources */,
 				9A52B98C79D02CC6542330F7 /* SettingsView.swift in Sources */,
 				0B575F32B500CD98DCF19810 /* SettingsViewModel.swift in Sources */,
+				BC21219A6E6CB37A76351350 /* SiBionicsProtocol.swift in Sources */,
+				B5C475EEC0B0F9D943BE8F8E /* SiBionicsSensorManager.swift in Sources */,
 				D19A7DC2FF2652340C0283D4 /* StatsView.swift in Sources */,
 				C2777EB02E91E63480349781 /* StatsViewModel.swift in Sources */,
 				BC5B1B30F4F112DACD901553 /* iGluccoApp.swift in Sources */,
