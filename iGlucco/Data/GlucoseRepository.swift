@@ -842,4 +842,57 @@ final class GlucoseRepository: ObservableObject {
 
         defaults.set(true, forKey: migrationKey)
     }
+
+    /// Migration v1 (SiBionics): purge readings stored with raw-only display values.
+    /// Early SiBionics support stored `value = rawGlucose / 10`, which is the raw lane,
+    /// not the displayed/calibrated lane. Re-fetch history so `value` can be rebuilt while
+    /// keeping `rawValue` as the true raw lane.
+    func migrateSiBionicsDisplayValueFormatIfNeeded() {
+        let migrationKey = "sibionics_history_format_v1_display_lane"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v1: deleted \(deletedCount) readings with raw-only display values. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
 }

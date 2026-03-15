@@ -178,6 +178,12 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     private static let v120Subtype1WearSeconds: TimeInterval = 1_966_080
     private static let v120OtherWearSeconds: TimeInterval = 1_972_800
 
+    /// Interim display-lane approximation until the full SiBionics algorithm is ported.
+    /// Juggluco's native fallback uses an additive offset (`display = raw + pollinterval`).
+    /// Real-world sessions show the raw lane tracking about 2.7-2.8 mmol/L below the
+    /// displayed lane, so keep a per-sensor additive delta for now.
+    private static let defaultDisplayOffsetMmol: Float = 2.75
+
     // MARK: - Key Group Rotation (V120 only)
 
     /// The 3 distinct key groups to try, in order.
@@ -595,12 +601,16 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         var historyEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
 
         for entry in entries {
-            let glucoseMgdL = entry.glucoseMgdL
+            let rawValueMmolL = Float(entry.rawGlucose) / 10.0
+            let rawValueMgdL = rawValueMmolL * 18.0182
+            let glucoseMgdL = approximateDisplayMgdL(fromRawMmol: rawValueMmolL)
             let eventTime = entry.eventTime(now: now)
 
-            // Skip clearly invalid readings
-            guard glucoseMgdL > 20 && glucoseMgdL < 500 else {
-                dlog("[SiBionics-CN] SKIP invalid glucose \(String(format: "%.1f", glucoseMgdL)) mg/dL at index \(entry.index)")
+            // Do not filter valid-but-low readings here; dying sensors can legitimately
+            // drift far below physiologic range. Only drop zero/negative values and
+            // clearly impossible highs.
+            guard rawValueMgdL > 0 && glucoseMgdL < 500 else {
+                dlog("[SiBionics-CN] SKIP invalid glucose display=\(String(format: "%.1f", glucoseMgdL)) raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL at index \(entry.index)")
                 continue
             }
 
@@ -612,22 +622,20 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                 UserDefaults.standard.set(Int(lastKnownIndex), forKey: "sibionics_last_index_\(sensorSerial)")
             }
 
-            let rawValueMmolL = Float(entry.rawGlucose) / 10.0
-
             if entry.isLive {
                 // Live/most recent entry
                 lastGlucoseMgdL = glucoseMgdL
                 // Chinese protocol doesn't provide trend in the same way
                 lastTrend = .notDetermined
 
-                dlog("[SiBionics-CN] LIVE glucose=\(String(format: "%.1f", glucoseMgdL)) mg/dL (\(String(format: "%.1f", rawValueMmolL)) mmol/L) temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
+                dlog("[SiBionics-CN] LIVE display=\(String(format: "%.1f", glucoseMgdL)) mg/dL raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
 
                 onGlucoseReading?(
                     glucoseMgdL,
-                    rawValueMmolL * 18.0182,  // rawValue in mg/dL
+                    rawValueMgdL,
                     Float(entry.rawTemperature),
                     Float(entry.rawImpedance),
-                    glucoseMgdL,  // sensorGlucose = same as calibrated
+                    glucoseMgdL,
                     sensorSerial
                 )
             } else {
@@ -635,7 +643,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                 historyEntries.append((
                     timestamp: eventTime,
                     value: glucoseMgdL,
-                    rawValue: rawValueMmolL * 18.0182,
+                    rawValue: rawValueMgdL,
                     rawI1: Float(entry.rawTemperature),
                     rawI2: Float(entry.rawImpedance),
                     sensorGlucose: glucoseMgdL,
@@ -785,11 +793,15 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         var historyEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
 
         for entry in entries {
-            let glucoseMgdL = entry.glucoseMgdL
+            let rawValueMmolL = Float(entry.rawGlucose) / 10.0
+            let rawValueMgdL = rawValueMmolL * 18.0182
+            let glucoseMgdL = approximateDisplayMgdL(fromRawMmol: rawValueMmolL)
 
-            // Skip clearly invalid readings
-            guard glucoseMgdL > 20 && glucoseMgdL < 500 else {
-                dlog("[SiBionics-V120] SKIP invalid glucose \(String(format: "%.1f", glucoseMgdL)) mg/dL at index \(entry.index)")
+            // Do not filter valid-but-low readings here; dying sensors can legitimately
+            // drift far below physiologic range. Only drop zero/negative values and
+            // clearly impossible highs.
+            guard rawValueMgdL > 0 && glucoseMgdL < 500 else {
+                dlog("[SiBionics-V120] SKIP invalid glucose display=\(String(format: "%.1f", glucoseMgdL)) raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL at index \(entry.index)")
                 continue
             }
 
@@ -801,23 +813,21 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                 UserDefaults.standard.set(Int(lastKnownIndex), forKey: "sibionics_last_index_\(sensorSerial)")
             }
 
-            let rawValueMmolL = Float(entry.rawGlucose) / 10.0
-
             if entry.reindex == 0 {
                 // Live/most recent entry — deliver via callback
                 lastGlucoseMgdL = glucoseMgdL
                 lastTrend = entry.trend
 
-                dlog("[SiBionics-V120] LIVE glucose=\(String(format: "%.1f", glucoseMgdL)) mg/dL (\(String(format: "%.1f", rawValueMmolL)) mmol/L) trend=\(entry.trend) temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
+                dlog("[SiBionics-V120] LIVE display=\(String(format: "%.1f", glucoseMgdL)) mg/dL raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL trend=\(entry.trend) temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
 
                 // SiBionics doesn't have separate i1/i2/sensorGlucose channels like AiDex.
                 // We map: rawI1 = temperature, rawI2 = impedance, sensorGlucose = glucoseMgdL
                 onGlucoseReading?(
                     glucoseMgdL,
-                    rawValueMmolL * 18.0182,  // rawValue in mg/dL
+                    rawValueMgdL,
                     Float(entry.rawTemperature),
                     Float(entry.rawImpedance),
-                    glucoseMgdL,  // sensorGlucose = same as calibrated
+                    glucoseMgdL,
                     sensorSerial
                 )
             } else {
@@ -825,7 +835,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                 historyEntries.append((
                     timestamp: entry.eventTime,
                     value: glucoseMgdL,
-                    rawValue: rawValueMmolL * 18.0182,
+                    rawValue: rawValueMgdL,
                     rawI1: Float(entry.rawTemperature),
                     rawI2: Float(entry.rawImpedance),
                     sensorGlucose: glucoseMgdL,
@@ -894,6 +904,13 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         case .unknown:
             return TimeInterval(SensorType.sibionics.maxLifetimeDays * 24 * 60 * 60)
         }
+    }
+
+    private func approximateDisplayMgdL(fromRawMmol rawMmol: Float) -> Float {
+        let offset = (UserDefaults.standard.object(forKey: "sibionics_display_offset_mmol_\(sensorSerial)") as? NSNumber)?.floatValue
+            ?? Self.defaultDisplayOffsetMmol
+        let displayMmol = max(rawMmol + offset, rawMmol)
+        return displayMmol * 18.0182
     }
 
     // MARK: - Timeouts
