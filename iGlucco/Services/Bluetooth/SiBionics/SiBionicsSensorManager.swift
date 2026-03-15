@@ -3,13 +3,25 @@
 // SiBionics CGM CoreBluetooth state machine
 // Handles connection, handshake, authentication, and glucose streaming
 //
-// Protocol: RC4-encrypted packets over custom FF30 service
-// Handshake: auth -> activation -> time sync -> data request -> streaming
+// Dual protocol support:
+// - Chinese protocol: plaintext AA 55 packets, no auth, 14-byte entries (big-endian)
+// - V120 protocol: RC4-encrypted packets, 4-step handshake, 8-byte entries (little-endian)
+//
+// Protocol detection: try Chinese first, fall back to V120 after 5s timeout
+// or on V120 auth marker detection.
 
 import Foundation
 import CoreBluetooth
 import Combine
-import os.log
+
+// MARK: - Protocol Mode
+
+/// Which wire protocol the sensor uses.
+enum SiBionicsProtocolMode: Int {
+    case unknown  = 0  // Not yet determined
+    case chinese  = 1  // Plaintext AA 55, no auth, 14-byte BE entries
+    case v120     = 2  // RC4-encrypted, 4-step handshake, 8-byte LE entries
+}
 
 // MARK: - Connection Phase
 
@@ -23,15 +35,17 @@ enum SiBionicsConnectionPhase: Equatable, CustomStringConvertible {
     case discoveringCharacteristics
     /// Enabling notifications on FF31
     case enablingNotifications
-    /// Auth packet sent, waiting for sensor response
+    /// Chinese protocol probe: sent plaintext data request, waiting for response
+    case probingChinese
+    /// V120: auth packet sent, waiting for sensor response
     case authenticating
-    /// Activation packet sent, waiting for sensor response
+    /// V120: activation packet sent, waiting for sensor response
     case activating
-    /// Time sync packet sent, waiting for sensor response
+    /// V120: time sync packet sent, waiting for sensor response
     case syncingTime
-    /// Data request sent, waiting for streaming to begin
+    /// V120: data request sent, waiting for streaming to begin
     case requestingData
-    /// Receiving glucose data
+    /// Receiving glucose data (either protocol)
     case streaming
     /// Error state
     case error(String)
@@ -42,6 +56,7 @@ enum SiBionicsConnectionPhase: Equatable, CustomStringConvertible {
         case .discoveringServices: return "Discovering Services"
         case .discoveringCharacteristics: return "Discovering Characteristics"
         case .enablingNotifications: return "Enabling Notifications"
+        case .probingChinese: return "Probing Chinese Protocol"
         case .authenticating: return "Authenticating"
         case .activating: return "Activating"
         case .syncingTime: return "Syncing Time"
@@ -56,12 +71,18 @@ enum SiBionicsConnectionPhase: Equatable, CustomStringConvertible {
 
 /// Manages the complete lifecycle of a SiBionics CGM sensor connection.
 ///
-/// Responsibilities:
-/// - Service/characteristic discovery for FF31 (notify) and FF32 (write)
-/// - RC4-encrypted 4-step handshake: auth -> activation -> time sync -> data request
-/// - Glucose data packet decryption and parsing
-/// - Reconnection with persisted last-known index for history backfill
-/// - Sensor variant detection (Chinese, EU, Hematonix, SiBionics 2, GS3)
+/// Supports two distinct protocols:
+/// - **Chinese**: Used by Chinese SiBionics 1 (siSubtype=0), possibly SiBionics 2 (siSubtype=3).
+///   Plaintext packets (no RC4), no auth handshake, 14-byte entries, big-endian fields.
+/// - **V120**: Used by EU/Sijoy, GS3, Hematonix. RC4-encrypted, 4-step handshake
+///   (auth -> activation -> time sync -> data request), 8-byte entries, little-endian fields.
+///
+/// Protocol detection:
+/// 1. Check UserDefaults for a previously successful protocol mode for this sensor serial.
+/// 2. If unknown, try Chinese first (send plaintext data request immediately).
+/// 3. If sensor responds with `AA 55 09` -> Chinese confirmed.
+/// 4. If sensor responds with V120 auth marker (`23 F7 6F D9 F4`) -> switch to V120.
+/// 5. If no response in 5s -> fall back to V120.
 ///
 /// This class does NOT own the CBCentralManager. It receives a connected CBPeripheral
 /// from BLEManager and manages the sensor-specific protocol from there.
@@ -99,8 +120,6 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
     // MARK: - Private Properties
 
-    private let logger = Logger(subsystem: "com.iglucco", category: "SiBionics")
-
     private var peripheral: CBPeripheral?
     private var centralManager: CBCentralManager?
     private var sensorSerial: String = ""
@@ -109,11 +128,19 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     private var notifyCharacteristic: CBCharacteristic?  // FF31
     private var writeCharacteristic: CBCharacteristic?   // FF32
 
-    /// Session identity key derived from variant registration key
+    /// Write type for FF32 — auto-detected from characteristic properties.
+    /// Android infers this from the property bits; we do the same.
+    /// .writeWithoutResponse if FF32 supports it, otherwise .withResponse.
+    private var writeType: CBCharacteristicWriteType = .withoutResponse
+
+    /// Detected protocol mode
+    private var protocolMode: SiBionicsProtocolMode = .unknown
+
+    /// Session identity key derived from variant registration key (V120 only)
     private var sessionKey: [UInt8]?
 
-    /// Sensor variant (determines which registration key to use)
-    private var variant: SiBionicsVariant = .eu
+    /// Sensor variant — determines which registration key to use (V120 only)
+    private var variant: SiBionicsVariant = .chinese
 
     /// Sensor MAC address (6 bytes, from CoreBluetooth identifier or advertisement)
     private var sensorMAC: [UInt8]?
@@ -124,13 +151,47 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     /// Sensor start time (computed from first reading: eventTime - index * 60)
     private var sensorStartTime: Date?
 
-    /// Timeout timer for handshake phases
+    /// Timeout timer for handshake phases / Chinese probe
     private var handshakeTimeout: Timer?
+
+    /// Chinese probe timeout (5s) — if no response, fall back to V120
+    private static let chineseProbeTimeoutInterval: TimeInterval = 5.0
+    /// After an echoed AA 55 07, wait longer for the real AA 55 09 data response.
+    private static let chineseDataTimeoutInterval: TimeInterval = 30.0
+    /// Auth timeout is shorter (5s) to allow fast key rotation
+    private static let authTimeoutInterval: TimeInterval = 5.0
+    /// Other handshake phases get a longer timeout
     private static let handshakeTimeoutInterval: TimeInterval = 15.0
 
     /// Timeout for data streaming (no data received)
     private var streamingTimeout: Timer?
     private static let streamingTimeoutInterval: TimeInterval = 300.0  // 5 minutes
+
+    /// Chinese protocol polling timer — requests new data every 60 seconds
+    private var chinesePollingTimer: Timer?
+    private static let chinesePollingInterval: TimeInterval = 60.0
+
+    /// Juggluco wear-duration rules for SiBionics.
+    /// Chinese/plaintext sensors use `(572h * 60 - 19) * 60 = 2,058,060s`.
+    /// V120 subtype 1 uses `1,966,080s`; other V120 variants use `1,972,800s`.
+    private static let chineseExpectedWearSeconds: TimeInterval = 2_058_060
+    private static let v120Subtype1WearSeconds: TimeInterval = 1_966_080
+    private static let v120OtherWearSeconds: TimeInterval = 1_972_800
+
+    // MARK: - Key Group Rotation (V120 only)
+
+    /// The 3 distinct key groups to try, in order.
+    /// Each group maps to one or more SiBionicsVariant values that share the same session key.
+    /// - Group 0: Chinese/SiBionics2 -> "GKSHGDU0TYA456G4"
+    /// - Group 1: EU/GS3           -> "THE544U0TYITE461"
+    /// - Group 2: Hematonix        -> "LQSS54U0RURUA99J"
+    private static let keyGroupVariants: [SiBionicsVariant] = [.chinese, .eu, .hematonix]
+
+    /// Index into keyGroupVariants for the current auth attempt
+    private var currentKeyGroupIndex: Int = 0
+
+    /// Whether auth has been accepted (to stop rotation)
+    private var authAccepted: Bool = false
 
     // MARK: - Attach / Detach
 
@@ -142,24 +203,50 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         self.peripheral = peripheral
         self.sensorSerial = serial
         self.centralManager = centralManager
+        self.authAccepted = false
 
-        // Determine variant from sensor name/serial
-        self.variant = detectVariant(name: peripheral.name, serial: serial)
+        dlog("[SiBionics] attach: \(peripheral.name ?? "nil") serial=\(serial)")
+        resolveSensorMAC()
 
-        // Derive session key for this variant
-        guard let key = SiBionicsCrypto.deriveSessionKey(variant: variant) else {
-            logger.error("SiBionics: failed to derive session key for variant \(self.variant.appId)")
-            phase = .error("Key derivation failed")
-            onError?("Failed to derive session key for SiBionics variant \(variant.appId)")
-            return
+        // Check for persisted protocol mode from a previous successful connection
+        let savedMode = UserDefaults.standard.integer(forKey: "sibionics_protocol_\(serial)")
+        if savedMode != 0, let mode = SiBionicsProtocolMode(rawValue: savedMode) {
+            self.protocolMode = mode
+            dlog("[SiBionics] using persisted protocol mode: \(mode)")
+        } else {
+            self.protocolMode = .unknown
+            dlog("[SiBionics] protocol mode unknown — will probe Chinese first")
         }
-        self.sessionKey = key
+
+        // Check for persisted variant from a previous successful V120 connection
+        if let savedRaw = UserDefaults.standard.object(forKey: "sibionics_variant_\(serial)") as? Int,
+           let saved = SiBionicsVariant(rawValue: savedRaw) {
+            self.variant = saved
+            self.currentKeyGroupIndex = Self.keyGroupVariants.firstIndex(of: saved) ?? 0
+            dlog("[SiBionics] using persisted variant: \(saved.appId) (keyGroup \(currentKeyGroupIndex))")
+        } else {
+            // Detect from name, defaulting to first key group
+            self.variant = detectVariant(name: peripheral.name, serial: serial)
+            self.currentKeyGroupIndex = Self.keyGroupVariants.firstIndex(of: variant) ?? 0
+            dlog("[SiBionics] detected variant: \(variant.appId) (keyGroup \(currentKeyGroupIndex))")
+        }
+
+        // Pre-derive V120 session key (needed if we switch to V120)
+        if let key = SiBionicsCrypto.deriveSessionKey(variant: variant) {
+            self.sessionKey = key
+            let keyAscii = String(key.compactMap { (0x20...0x7E).contains($0) ? Character(Unicode.Scalar($0)) : nil })
+            dlog("[SiBionics] derived session key: \(keyAscii)")
+        } else {
+            dlog("[SiBionics] WARNING: failed to derive session key for \(variant.appId) — V120 will fail")
+        }
 
         // Restore last known index from UserDefaults
         let savedIndex = UserDefaults.standard.integer(forKey: "sibionics_last_index_\(serial)")
         if savedIndex > 0 {
             lastKnownIndex = UInt16(min(savedIndex, Int(UInt16.max)))
-            logger.info("SiBionics: restored last index \(self.lastKnownIndex) for \(serial)")
+            dlog("[SiBionics] restored lastKnownIndex=\(lastKnownIndex) for \(serial)")
+        } else {
+            lastKnownIndex = 0
         }
 
         // Take over as peripheral delegate
@@ -167,9 +254,8 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         phase = .discoveringServices
 
         // Discover SiBionics service
+        dlog("[SiBionics] starting service discovery for FF30")
         peripheral.discoverServices([SiBionicsUUID.service])
-
-        logger.info("SiBionics: attached to \(peripheral.name ?? "unknown") serial=\(serial) variant=\(self.variant.appId)")
     }
 
     /// Called by BLEManager on disconnect or when forgetting the sensor.
@@ -178,6 +264,8 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         handshakeTimeout = nil
         streamingTimeout?.invalidate()
         streamingTimeout = nil
+        chinesePollingTimer?.invalidate()
+        chinesePollingTimer = nil
 
         if let peripheral = peripheral {
             // Unsubscribe from notifications
@@ -192,47 +280,31 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         notifyCharacteristic = nil
         writeCharacteristic = nil
         sensorMAC = nil
+        authAccepted = false
         phase = .disconnected
 
-        logger.info("SiBionics: detached")
+        dlog("[SiBionics] detached")
     }
 
     // MARK: - Variant Detection
 
     /// Detect the SiBionics variant from the sensor's BLE name and serial.
     ///
-    /// The variant determines which registration key and session identity key to use.
     /// Detection heuristics:
-    /// - GS3 sensors have "GS3" or "gs3" in their name
-    /// - SiBionics 2 sensors have specific name patterns (subtype 3)
-    /// - Default to EU variant for non-Chinese regions
-    ///
-    /// TODO: Refine detection as more real sensor data becomes available.
+    /// - GS3 sensors have "GS3" or "gks2" in their name
+    /// - Default to Chinese variant (most common globally and shares key with SiBionics 2)
+    /// - If auth fails, key rotation will try EU and Hematonix keys automatically
     private func detectVariant(name: String?, serial: String) -> SiBionicsVariant {
         let deviceName = (name ?? "").lowercased()
 
         // GS3 detection
         if deviceName.contains("gs3") || deviceName.contains("gks2") {
-            // Use iOS key for GS3 (both keys produce same session key)
             return .gs3iOS
         }
 
-        // Try to match based on the 4-digit suffix pattern from SiBionicsSetupWizard
-        // SiBionics 2 uses subtype 3, requires explicit transmitter code
-        // For now, use the EU variant as default (most common for non-Chinese users)
-
-        // The user can test with Chinese and SiBionics 2 sensors.
-        // Since Chinese and SiBionics 2 share the same session key ("GKSHGDU0TYA456G4"),
-        // and EU/GS3 share "THE544U0TYITE461", the variant mainly matters for
-        // the app name verification step.
-
-        // Check persisted variant preference
-        if let savedVariant = UserDefaults.standard.string(forKey: "sibionics_variant_\(serial)"),
-           let saved = SiBionicsVariant(rawValue: Int(savedVariant) ?? -1) {
-            return saved
-        }
-
-        return .eu
+        // Default to Chinese — shares session key with SiBionics 2
+        // If this is wrong, key rotation will try EU and Hematonix
+        return .chinese
     }
 
     /// Detect the SiBionics sensor variant from the device name.
@@ -242,7 +314,6 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         let lower = name.lowercased()
 
         // Known SiBionics device name patterns:
-        // - 10-char alphanumeric names like "P225043JMV"
         // - Names containing "sibionics", "gs3", "sijoy", "eco"
         if lower.contains("sibionics") || lower.contains("sijoy") ||
            lower.contains("gs3") || lower.contains("gks2") {
@@ -254,18 +325,373 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         return false
     }
 
-    // MARK: - Protocol State Machine
+    // MARK: - Protocol Probe (Chinese-First Strategy)
 
-    /// Send the initial auth packet to start the handshake.
+    /// Start the protocol detection sequence.
+    /// If we already know the protocol mode (from a previous connection), skip probing.
+    private func startProtocolProbe() {
+        switch protocolMode {
+        case .chinese:
+            dlog("[SiBionics] protocol mode = Chinese (persisted) — sending data request immediately")
+            sendChineseDataRequest()
+            startChineseProbeTimeout()
+
+        case .v120:
+            dlog("[SiBionics] protocol mode = V120 (persisted) — starting auth")
+            sendAuthPacket()
+
+        case .unknown:
+            dlog("[SiBionics] protocol mode unknown — probing Chinese first (5s timeout)")
+            sendChineseDataRequest()
+            startChineseProbeTimeout()
+        }
+    }
+
+    /// Send a Chinese-format plaintext data request.
+    private func sendChineseDataRequest() {
+        guard let peripheral = peripheral,
+              let writeChar = writeCharacteristic else {
+            dlog("[SiBionics] ERROR: cannot send Chinese data request — missing peripheral/characteristic")
+            return
+        }
+
+        resolveSensorMAC()
+
+        // CoreBluetooth on macOS doesn't expose raw MAC addresses.
+        // Try private APIs first; if unavailable, fall back to zeroed MAC.
+        let mac = sensorMAC ?? [UInt8](repeating: 0, count: 6)
+
+        // Android initializes new SiBionics sensors with siIndex/lockcount = 1, not 0.
+        // Matching that avoids asking from an index the sensor may treat as invalid.
+        let requestIndex = max(lastKnownIndex, 1)
+
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: requestIndex,
+            macAddress: mac
+        )
+
+        // Only set probingChinese phase during initial probe, not during polling
+        if phase != .streaming {
+            phase = .probingChinese
+        }
+        peripheral.writeValue(Data(packet), for: writeChar, type: writeType)
+
+        let hex = packet.map { String(format: "%02x", $0) }.joined(separator: " ")
+        dlog("[SiBionics] sent Chinese data request index=\(requestIndex) (\(packet.count) bytes, writeType=\(writeType == .withResponse ? "withResponse" : "withoutResponse")): \(hex)")
+    }
+
+    private func resolveSensorMAC() {
+        guard sensorMAC == nil,
+              let peripheral = peripheral else {
+            return
+        }
+
+        let bdAddressSelector = NSSelectorFromString("BDAddress")
+        if peripheral.responds(to: bdAddressSelector),
+           let value = peripheral.perform(bdAddressSelector)?.takeUnretainedValue(),
+           let mac = parseMACValue(value) {
+            sensorMAC = mac
+            dlog("[SiBionics] resolved BLE address via CBPeripheral.BDAddress: \(formatMAC(mac))")
+            return
+        }
+
+        let retrieveSelector = NSSelectorFromString("retrieveAddressForPeripheral:")
+        if let centralManager,
+           centralManager.responds(to: retrieveSelector),
+           let value = centralManager.perform(retrieveSelector, with: peripheral)?.takeUnretainedValue(),
+           let mac = parseMACValue(value) {
+            sensorMAC = mac
+            dlog("[SiBionics] resolved BLE address via CBCentralManager.retrieveAddressForPeripheral: \(formatMAC(mac))")
+            return
+        }
+    }
+
+    private func parseMACValue(_ value: Any) -> [UInt8]? {
+        if let data = value as? Data, data.count >= 6 {
+            return Array(data.prefix(6))
+        }
+
+        if let data = value as? NSData, data.length >= 6 {
+            var bytes = [UInt8](repeating: 0, count: 6)
+            data.getBytes(&bytes, length: 6)
+            return bytes
+        }
+
+        if let string = value as? String, let mac = SiBionicsMAC.parse(string) {
+            return mac
+        }
+
+        let description = String(describing: value)
+        if let mac = SiBionicsMAC.parse(description) {
+            return mac
+        }
+
+        let hexChars = description.filter { $0.isHexDigit }
+        if hexChars.count >= 12 {
+            let compact = String(hexChars.prefix(12))
+            let pairs = stride(from: 0, to: 12, by: 2).map {
+                compact.index(compact.startIndex, offsetBy: $0)..<compact.index(compact.startIndex, offsetBy: $0 + 2)
+            }
+            let macString = pairs.map { String(compact[$0]) }.joined(separator: ":")
+            if let mac = SiBionicsMAC.parse(macString) {
+                return mac
+            }
+        }
+
+        return nil
+    }
+
+    private func formatMAC(_ mac: [UInt8]) -> String {
+        mac.map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    /// Start the 5-second timeout for Chinese probe.
+    /// If no response, fall back to V120.
+    private func startChineseProbeTimeout() {
+        handshakeTimeout?.invalidate()
+        handshakeTimeout = Timer.scheduledTimer(withTimeInterval: Self.chineseProbeTimeoutInterval, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            guard self.phase == .probingChinese else { return }  // Already got a response
+
+            dlog("[SiBionics] Chinese probe timeout (5s) — no response, switching to V120")
+            self.protocolMode = .v120
+            self.sendAuthPacket()
+        }
+    }
+
+    /// After the sensor echoes AA 55 07, wait longer for the actual AA 55 09 payload.
+    /// Android does not immediately retry here; it keeps the connection open and waits.
+    private func startChineseDataTimeout() {
+        handshakeTimeout?.invalidate()
+        handshakeTimeout = Timer.scheduledTimer(withTimeInterval: Self.chineseDataTimeoutInterval, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            guard self.phase == .probingChinese else { return }
+
+            dlog("[SiBionics] Chinese data timeout (30s) — echoed request but still no AA 55 09, retrying")
+            self.sendChineseDataRequest()
+            self.startChineseProbeTimeout()
+        }
+    }
+
+    // MARK: - Incoming Packet Router
+
+    /// Route an incoming BLE notification to the correct protocol handler.
+    /// Called from `peripheral(_:didUpdateValueFor:error:)`.
+    private func handleIncomingPacket(_ data: Data) {
+        let bytes = [UInt8](data)
+        guard !bytes.isEmpty else { return }
+
+        // Check for Chinese protocol markers
+        if bytes.count >= 3 && bytes[0] == 0xAA && bytes[1] == 0x55 {
+            // Chinese protocol response
+            handleChineseResponse(data)
+            return
+        }
+
+        // Check for V120 auth marker during Chinese probe
+        // (sensor received our Chinese plaintext request but responded with RC4-encrypted handshake)
+        let v120AuthMarker: [UInt8] = [0x23, 0xF7, 0x6F, 0xD9, 0xF4]
+        if phase == .probingChinese && bytes.count == v120AuthMarker.count && bytes == v120AuthMarker {
+            dlog("[SiBionics] V120 auth marker detected during Chinese probe — switching to V120")
+            cancelHandshakeTimeout()
+            protocolMode = .v120
+            // Persist for faster reconnection
+            UserDefaults.standard.set(SiBionicsProtocolMode.v120.rawValue, forKey: "sibionics_protocol_\(sensorSerial)")
+            sendAuthPacket()
+            return
+        }
+
+        // Otherwise treat as V120 RC4-encrypted packet
+        handleV120Response(data)
+    }
+
+    // MARK: - Chinese Protocol Handling
+
+    /// Handle a Chinese protocol response (AA 55 header detected).
+    private func handleChineseResponse(_ data: Data) {
+        let bytes = [UInt8](data)
+
+        // Handle echo of our own data request (AA 55 07) — ignore it
+        // The sensor echoes back the request as an acknowledgment before sending data (AA 55 09).
+        if bytes.count >= 3 && bytes[2] == 0x07 {
+            if protocolMode == .unknown {
+                dlog("[SiBionics] Chinese echo received during probe — switching to Chinese wait mode")
+                protocolMode = .chinese
+            }
+            cancelHandshakeTimeout()
+            startChineseDataTimeout()
+            dlog("[SiBionics-CN] received echo of data request (AA 55 07) — waiting for data response")
+            return
+        }
+
+        // Only confirm Chinese after a real response packet, not the echoed request.
+        if bytes.count >= 3 && bytes[2] == 0x09 && (protocolMode == .unknown || phase == .probingChinese) {
+            dlog("[SiBionics] Chinese protocol CONFIRMED")
+            protocolMode = .chinese
+            cancelHandshakeTimeout()
+            UserDefaults.standard.set(SiBionicsProtocolMode.chinese.rawValue, forKey: "sibionics_protocol_\(sensorSerial)")
+        }
+
+        let result = SiBionicsChinesePacketParser.parse(rawData: data)
+
+        switch result {
+        case .glucoseData(let entries):
+            if entries.isEmpty {
+                dlog("[SiBionics-CN] data response with 0 entries (no new data)")
+                // Still transition to streaming and start polling
+                if phase != .streaming {
+                    phase = .streaming
+                    startStreamingTimeout()
+                }
+                resetStreamingTimeout()
+                startChinesePollingTimer()
+                return
+            }
+            dlog("[SiBionics-CN] received \(entries.count) glucose entries")
+            processChineseGlucoseData(entries)
+
+        case .v120AuthRequired:
+            // Shouldn't happen here (we already checked above), but handle it
+            dlog("[SiBionics-CN] unexpected V120 auth required in Chinese handler — switching to V120")
+            protocolMode = .v120
+            UserDefaults.standard.set(SiBionicsProtocolMode.v120.rawValue, forKey: "sibionics_protocol_\(sensorSerial)")
+            sendAuthPacket()
+
+        case .checksumError:
+            dlog("[SiBionics-CN] CHECKSUM ERROR on \(data.count)-byte packet: \(data.map { String(format: "%02x", $0) }.joined(separator: " "))")
+
+        case .unknown(let bytes):
+            let hex = bytes.prefix(20).map { String(format: "%02x", $0) }.joined(separator: " ")
+            dlog("[SiBionics-CN] unknown packet (\(bytes.count) bytes): \(hex)")
+        }
+    }
+
+    /// Process parsed Chinese glucose data entries.
+    private func processChineseGlucoseData(_ entries: [SiBionicsChinesePacketParser.ChineseGlucoseEntry]) {
+        guard !entries.isEmpty else { return }
+
+        packetsReceived += 1
+        resetStreamingTimeout()
+
+        // Transition to streaming if not yet there
+        if phase != .streaming {
+            cancelHandshakeTimeout()
+            phase = .streaming
+            startStreamingTimeout()
+        }
+
+        let now = Date()
+
+        // Compute sensor start time from first entry if not yet known
+        if sensorStartTime == nil, let first = entries.first {
+            let eventTime = first.eventTime(now: now)
+            let startTime = Date(timeIntervalSince1970: eventTime.timeIntervalSince1970 - Double(first.index) * 60.0)
+            sensorStartTime = startTime
+            dlog("[SiBionics-CN] sensor start time: \(startTime) (from index \(first.index))")
+            emitSensorInfo()
+        }
+
+        // Separate live vs history entries
+        var historyEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
+
+        for entry in entries {
+            let glucoseMgdL = entry.glucoseMgdL
+            let eventTime = entry.eventTime(now: now)
+
+            // Skip clearly invalid readings
+            guard glucoseMgdL > 20 && glucoseMgdL < 500 else {
+                dlog("[SiBionics-CN] SKIP invalid glucose \(String(format: "%.1f", glucoseMgdL)) mg/dL at index \(entry.index)")
+                continue
+            }
+
+            readingsReceived += 1
+
+            // Update last known index
+            if entry.index >= lastKnownIndex {
+                lastKnownIndex = entry.index + 1
+                UserDefaults.standard.set(Int(lastKnownIndex), forKey: "sibionics_last_index_\(sensorSerial)")
+            }
+
+            let rawValueMmolL = Float(entry.rawGlucose) / 10.0
+
+            if entry.isLive {
+                // Live/most recent entry
+                lastGlucoseMgdL = glucoseMgdL
+                // Chinese protocol doesn't provide trend in the same way
+                lastTrend = .notDetermined
+
+                dlog("[SiBionics-CN] LIVE glucose=\(String(format: "%.1f", glucoseMgdL)) mg/dL (\(String(format: "%.1f", rawValueMmolL)) mmol/L) temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
+
+                onGlucoseReading?(
+                    glucoseMgdL,
+                    rawValueMmolL * 18.0182,  // rawValue in mg/dL
+                    Float(entry.rawTemperature),
+                    Float(entry.rawImpedance),
+                    glucoseMgdL,  // sensorGlucose = same as calibrated
+                    sensorSerial
+                )
+            } else {
+                // History entry
+                historyEntries.append((
+                    timestamp: eventTime,
+                    value: glucoseMgdL,
+                    rawValue: rawValueMmolL * 18.0182,
+                    rawI1: Float(entry.rawTemperature),
+                    rawI2: Float(entry.rawImpedance),
+                    sensorGlucose: glucoseMgdL,
+                    sensorSerial: sensorSerial
+                ))
+            }
+        }
+
+        // Deliver history entries
+        if !historyEntries.isEmpty {
+            dlog("[SiBionics-CN] delivering \(historyEntries.count) history entries (idx \(entries.first?.index ?? 0)...\(entries.last?.index ?? 0))")
+            onHistoryReadings?(historyEntries)
+        }
+
+        // Schedule next Chinese poll (Chinese protocol requires periodic polling)
+        startChinesePollingTimer()
+    }
+
+    // MARK: - V120 Protocol Handling
+
+    /// Handle a V120 (RC4-encrypted) response.
+    private func handleV120Response(_ data: Data) {
+        let result = SiBionicsPacketParser.parse(encrypted: data)
+
+        switch result {
+        case .handshake(let responseType):
+            dlog("[SiBionics-V120] handshake response: \(responseType) (phase: \(phase))")
+            handleV120HandshakeResponse(responseType)
+
+        case .glucoseData(let entries):
+            if !entries.isEmpty {
+                dlog("[SiBionics-V120] received \(entries.count) glucose entries, latest: \(String(format: "%.1f", entries.last?.glucoseMgdL ?? 0)) mg/dL, index: \(entries.last?.index ?? 0)")
+            } else {
+                dlog("[SiBionics-V120] keepalive/status packet (0 entries)")
+            }
+            processV120GlucoseData(entries)
+
+        case .checksumError:
+            dlog("[SiBionics-V120] CHECKSUM ERROR on \(data.count)-byte packet: \(data.map { String(format: "%02x", $0) }.joined(separator: " "))")
+
+        case .unknown(let plaintext):
+            dlog("[SiBionics-V120] unknown packet (\(plaintext.count) bytes): cmd=0x\(String(format: "%02x", plaintext.count > 1 ? plaintext[1] : 0))")
+        }
+    }
+
+    // MARK: - V120 Protocol State Machine
+
+    /// Send the V120 auth packet to start the handshake.
     private func sendAuthPacket() {
         guard let peripheral = peripheral,
               let writeChar = writeCharacteristic,
               let sessionKey = sessionKey else {
-            logger.error("SiBionics: cannot send auth — missing peripheral/characteristic/key")
+            dlog("[SiBionics-V120] ERROR: cannot send auth — missing peripheral/characteristic/key")
             return
         }
 
-        // Get MAC address from peripheral identifier
         // CoreBluetooth doesn't expose the raw MAC on macOS/iOS, so we use
         // a zeroed MAC (the sensor accepts it for auth)
         let mac = sensorMAC ?? [UInt8](repeating: 0, count: 6)
@@ -276,19 +702,19 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         )
 
         phase = .authenticating
-        peripheral.writeValue(Data(encrypted), for: writeChar, type: .withResponse)
-        startHandshakeTimeout()
+        peripheral.writeValue(Data(encrypted), for: writeChar, type: writeType)
+        startAuthTimeout()
 
-        logger.info("SiBionics: sent auth packet (\(encrypted.count) bytes)")
+        dlog("[SiBionics-V120] sent auth packet (\(encrypted.count) bytes) with key group \(currentKeyGroupIndex) (\(variant.appId))")
     }
 
-    /// Handle a handshake response and send the next command.
-    private func handleHandshakeResponse(_ type: SiBionicsResponseType) {
+    /// Handle a V120 handshake response and send the next command.
+    private func handleV120HandshakeResponse(_ type: SiBionicsResponseType) {
         cancelHandshakeTimeout()
 
         guard let peripheral = peripheral,
               let writeChar = writeCharacteristic else {
-            logger.error("SiBionics: cannot continue handshake — missing peripheral/characteristic")
+            dlog("[SiBionics-V120] ERROR: cannot continue handshake — missing peripheral/characteristic")
             return
         }
 
@@ -296,39 +722,42 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
         switch type {
         case .authAccepted:
-            // Auth accepted -> send activation
-            logger.info("SiBionics: auth accepted, sending activation")
+            // Auth accepted — this key group works! Persist it.
+            authAccepted = true
+            protocolMode = .v120
+            UserDefaults.standard.set(variant.rawValue, forKey: "sibionics_variant_\(sensorSerial)")
+            UserDefaults.standard.set(SiBionicsProtocolMode.v120.rawValue, forKey: "sibionics_protocol_\(sensorSerial)")
+            dlog("[SiBionics-V120] AUTH ACCEPTED — persisted variant \(variant.appId) for \(sensorSerial)")
+
+            // Send activation
             let encrypted = SiBionicsPacketBuilder.buildActivationPacket(timestamp: timestamp)
             phase = .activating
-            peripheral.writeValue(Data(encrypted), for: writeChar, type: .withResponse)
+            peripheral.writeValue(Data(encrypted), for: writeChar, type: writeType)
             startHandshakeTimeout()
 
         case .timeSyncNeeded:
-            // Time sync needed -> send time sync
-            logger.info("SiBionics: time sync needed, sending isec update")
+            dlog("[SiBionics-V120] time sync needed, sending isec update")
             let encrypted = SiBionicsPacketBuilder.buildTimeSyncPacket(timestamp: timestamp)
             phase = .syncingTime
-            peripheral.writeValue(Data(encrypted), for: writeChar, type: .withResponse)
+            peripheral.writeValue(Data(encrypted), for: writeChar, type: writeType)
             startHandshakeTimeout()
 
         case .dataRequested:
-            // Sensor wants data -> send data request with last known index
-            logger.info("SiBionics: data requested, sending data request from index \(self.lastKnownIndex)")
+            dlog("[SiBionics-V120] data requested, sending data request from index \(lastKnownIndex)")
             let encrypted = SiBionicsPacketBuilder.buildDataRequestPacket(lastIndex: lastKnownIndex)
             phase = .requestingData
-            peripheral.writeValue(Data(encrypted), for: writeChar, type: .withResponse)
+            peripheral.writeValue(Data(encrypted), for: writeChar, type: writeType)
             startHandshakeTimeout()
 
         case .streamingReady:
-            // Sensor is ready to stream
-            logger.info("SiBionics: streaming ready")
+            dlog("[SiBionics-V120] STREAMING READY — waiting for glucose data")
             phase = .streaming
             startStreamingTimeout()
         }
     }
 
-    /// Process a received glucose data packet.
-    private func processGlucoseData(_ entries: [SiBionicsGlucoseEntry]) {
+    /// Process V120 glucose data entries.
+    private func processV120GlucoseData(_ entries: [SiBionicsGlucoseEntry]) {
         guard !entries.isEmpty else {
             // Keepalive / status packet — reset streaming timeout
             resetStreamingTimeout()
@@ -348,7 +777,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         if sensorStartTime == nil, let first = entries.first {
             let startTime = Date(timeIntervalSince1970: first.eventTime.timeIntervalSince1970 - Double(first.index) * 60.0)
             sensorStartTime = startTime
-            logger.info("SiBionics: computed sensor start time: \(startTime)")
+            dlog("[SiBionics-V120] sensor start time: \(startTime) (from index \(first.index))")
             emitSensorInfo()
         }
 
@@ -360,7 +789,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
             // Skip clearly invalid readings
             guard glucoseMgdL > 20 && glucoseMgdL < 500 else {
-                logger.warning("SiBionics: skipping invalid glucose \(glucoseMgdL) mg/dL at index \(entry.index)")
+                dlog("[SiBionics-V120] SKIP invalid glucose \(String(format: "%.1f", glucoseMgdL)) mg/dL at index \(entry.index)")
                 continue
             }
 
@@ -378,6 +807,8 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                 // Live/most recent entry — deliver via callback
                 lastGlucoseMgdL = glucoseMgdL
                 lastTrend = entry.trend
+
+                dlog("[SiBionics-V120] LIVE glucose=\(String(format: "%.1f", glucoseMgdL)) mg/dL (\(String(format: "%.1f", rawValueMmolL)) mmol/L) trend=\(entry.trend) temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
 
                 // SiBionics doesn't have separate i1/i2/sensorGlucose channels like AiDex.
                 // We map: rawI1 = temperature, rawI2 = impedance, sensorGlucose = glucoseMgdL
@@ -405,7 +836,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
         // Deliver history entries if any
         if !historyEntries.isEmpty {
-            logger.info("SiBionics: delivering \(historyEntries.count) history entries")
+            dlog("[SiBionics-V120] delivering \(historyEntries.count) history entries (idx \(entries.first?.index ?? 0)...\(entries.last?.index ?? 0))")
             onHistoryReadings?(historyEntries)
         }
     }
@@ -413,41 +844,78 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     // MARK: - Sensor Info
 
     private func emitSensorInfo() {
-        let startDate = sensorStartTime ?? Date()
-        let startVerified = sensorStartTime != nil
+        let startDate: Date
+        let expectedEndDate: Date
+        let startVerified: Bool
 
-        // Check if we have a persisted sensor with a known start date
-        if let persisted = lookupPersistedSensor?(sensorSerial) {
-            onSensorInfo?(SensorInfo(
-                serial: sensorSerial,
-                type: .sibionics,
-                status: .active,
-                startDate: persisted.startDate,
-                lastReading: Date(),
-                startDateVerified: persisted.startDateVerified
-            ))
+        if let known = sensorStartTime {
+            startDate = known
+            expectedEndDate = calculateExpectedEndDate(from: known)
+            startVerified = true
+            dlog("[SiBionics] emitSensorInfo: using protocol-derived startDate=\(known), expectedEndDate=\(expectedEndDate)")
+        } else if let persisted = lookupPersistedSensor?(sensorSerial) {
+            startDate = persisted.startDate
+            expectedEndDate = persisted.expectedEndDate
+            startVerified = persisted.startDateVerified
+            dlog("[SiBionics] emitSensorInfo: using persisted startDate=\(persisted.startDate), expectedEndDate=\(persisted.expectedEndDate), verified=\(persisted.startDateVerified)")
         } else {
-            onSensorInfo?(SensorInfo(
-                serial: sensorSerial,
-                type: .sibionics,
-                status: .active,
-                startDate: startDate,
-                lastReading: Date(),
-                startDateVerified: startVerified
-            ))
+            startDate = Date()
+            expectedEndDate = calculateExpectedEndDate(from: startDate)
+            startVerified = false
+            dlog("[SiBionics] emitSensorInfo: no persisted startDate, using Date() = \(startDate) (UNVERIFIED)")
+        }
+
+        onSensorInfo?(SensorInfo(
+            serial: sensorSerial,
+            type: .sibionics,
+            status: .active,
+            startDate: startDate,
+            expectedEndDate: expectedEndDate,
+            lastReading: Date(),
+            startDateVerified: startVerified
+        ))
+    }
+
+    private func calculateExpectedEndDate(from startDate: Date) -> Date {
+        startDate.addingTimeInterval(expectedWearDurationSeconds())
+    }
+
+    private func expectedWearDurationSeconds() -> TimeInterval {
+        switch protocolMode {
+        case .chinese:
+            return Self.chineseExpectedWearSeconds
+        case .v120:
+            switch variant {
+            case .eu:
+                return Self.v120Subtype1WearSeconds
+            default:
+                return Self.v120OtherWearSeconds
+            }
+        case .unknown:
+            return TimeInterval(SensorType.sibionics.maxLifetimeDays * 24 * 60 * 60)
         }
     }
 
     // MARK: - Timeouts
 
+    /// Start a short auth timeout (5s). If no auth response, try next key group.
+    private func startAuthTimeout() {
+        handshakeTimeout?.invalidate()
+        handshakeTimeout = Timer.scheduledTimer(withTimeInterval: Self.authTimeoutInterval, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            dlog("[SiBionics-V120] auth timeout (5s) — key group \(self.currentKeyGroupIndex) (\(self.variant.appId)) did not work")
+            self.tryNextKeyGroup()
+        }
+    }
+
     private func startHandshakeTimeout() {
         handshakeTimeout?.invalidate()
         handshakeTimeout = Timer.scheduledTimer(withTimeInterval: Self.handshakeTimeoutInterval, repeats: false) { [weak self] _ in
             guard let self = self else { return }
-            self.logger.warning("SiBionics: handshake timeout in phase \(self.phase.description)")
+            dlog("[SiBionics-V120] handshake timeout (15s) in phase \(self.phase.description)")
             self.onError?("Handshake timeout in phase: \(self.phase.description)")
-            // Don't disconnect — try to retry the current phase
-            self.retryCurrentPhase()
+            // Re-send auth to restart handshake
+            self.sendAuthPacket()
         }
     }
 
@@ -460,7 +928,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         streamingTimeout?.invalidate()
         streamingTimeout = Timer.scheduledTimer(withTimeInterval: Self.streamingTimeoutInterval, repeats: false) { [weak self] _ in
             guard let self = self else { return }
-            self.logger.warning("SiBionics: streaming timeout — no data for \(Self.streamingTimeoutInterval)s")
+            dlog("[SiBionics] streaming timeout — no data for \(Int(Self.streamingTimeoutInterval))s")
             self.onError?("No data received for \(Int(Self.streamingTimeoutInterval))s")
         }
     }
@@ -471,16 +939,55 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         }
     }
 
-    private func retryCurrentPhase() {
-        switch phase {
-        case .authenticating:
-            sendAuthPacket()
-        case .activating, .syncingTime, .requestingData:
-            // Re-send auth to restart the handshake from the beginning
-            sendAuthPacket()
-        default:
-            break
+    // MARK: - Chinese Polling Timer
+
+    /// Start (or restart) the periodic polling timer for Chinese protocol.
+    /// Chinese sensors don't auto-stream — we must send data requests every ~60s.
+    private func startChinesePollingTimer() {
+        chinesePollingTimer?.invalidate()
+        chinesePollingTimer = Timer.scheduledTimer(withTimeInterval: Self.chinesePollingInterval, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard self.protocolMode == .chinese, self.phase == .streaming else { return }
+            dlog("[SiBionics-CN] polling timer fired — sending data request (idx=\(self.lastKnownIndex))")
+            self.sendChineseDataRequest()
         }
+    }
+
+    // MARK: - Key Group Rotation (V120 only)
+
+    /// Try the next key group. Called when auth times out (sensor didn't respond).
+    private func tryNextKeyGroup() {
+        // Move to the next key group
+        currentKeyGroupIndex += 1
+
+        if currentKeyGroupIndex >= Self.keyGroupVariants.count {
+            // All 3 key groups exhausted
+            dlog("[SiBionics-V120] ERROR: all 3 key groups exhausted — none accepted by sensor")
+            phase = .error("Auth failed: all key groups rejected")
+            onError?("SiBionics auth failed: none of the 3 session keys were accepted by the sensor")
+            // Reset for next connection attempt
+            currentKeyGroupIndex = 0
+            return
+        }
+
+        let newVariant = Self.keyGroupVariants[currentKeyGroupIndex]
+        dlog("[SiBionics-V120] rotating to key group \(currentKeyGroupIndex): \(newVariant.appId)")
+
+        // Derive the new session key
+        guard let key = SiBionicsCrypto.deriveSessionKey(variant: newVariant) else {
+            dlog("[SiBionics-V120] ERROR: key derivation failed for \(newVariant.appId)")
+            // Try the next one
+            tryNextKeyGroup()
+            return
+        }
+
+        self.variant = newVariant
+        self.sessionKey = key
+        let keyAscii = String(key.compactMap { (0x20...0x7E).contains($0) ? Character(Unicode.Scalar($0)) : nil })
+        dlog("[SiBionics-V120] new session key: \(keyAscii)")
+
+        // Retry auth with the new key
+        sendAuthPacket()
     }
 
     // MARK: - Write Helper
@@ -488,10 +995,10 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     private func writeToSensor(_ data: [UInt8]) {
         guard let peripheral = peripheral,
               let writeChar = writeCharacteristic else {
-            logger.error("SiBionics: cannot write — no peripheral or write characteristic")
+            dlog("[SiBionics] ERROR: cannot write — no peripheral or write characteristic")
             return
         }
-        peripheral.writeValue(Data(data), for: writeChar, type: .withResponse)
+        peripheral.writeValue(Data(data), for: writeChar, type: writeType)
     }
 }
 
@@ -501,18 +1008,20 @@ extension SiBionicsSensorManager: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error = error {
-            logger.error("SiBionics: service discovery error: \(error.localizedDescription)")
+            dlog("[SiBionics] service discovery ERROR: \(error.localizedDescription)")
             phase = .error("Service discovery failed: \(error.localizedDescription)")
             onError?("Service discovery failed")
             return
         }
 
         guard let services = peripheral.services else {
-            logger.error("SiBionics: no services found")
+            dlog("[SiBionics] ERROR: no services found")
             phase = .error("No services found")
             onError?("No SiBionics services found")
             return
         }
+
+        dlog("[SiBionics] discovered \(services.count) services: \(services.map { $0.uuid.uuidString }.joined(separator: ", "))")
 
         // Find the SiBionics service (FF30)
         for service in services {
@@ -522,53 +1031,62 @@ extension SiBionicsSensorManager: CBPeripheralDelegate {
                     [SiBionicsUUID.notify, SiBionicsUUID.write],
                     for: service
                 )
-                logger.info("SiBionics: found FF30 service, discovering characteristics")
+                dlog("[SiBionics] found FF30 service — discovering characteristics")
                 return
             }
         }
 
-        logger.error("SiBionics: FF30 service not found among \(services.map { $0.uuid.uuidString })")
+        dlog("[SiBionics] ERROR: FF30 service not found")
         phase = .error("SiBionics service not found")
         onError?("SiBionics service (FF30) not found")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         if let error = error {
-            logger.error("SiBionics: characteristic discovery error: \(error.localizedDescription)")
+            dlog("[SiBionics] characteristic discovery ERROR: \(error.localizedDescription)")
             phase = .error("Characteristic discovery failed")
             onError?("Characteristic discovery failed")
             return
         }
 
         guard let characteristics = service.characteristics else {
-            logger.error("SiBionics: no characteristics found")
+            dlog("[SiBionics] ERROR: no characteristics found in FF30")
             phase = .error("No characteristics found")
             return
         }
+
+        dlog("[SiBionics] discovered \(characteristics.count) characteristics: \(characteristics.map { $0.uuid.uuidString }.joined(separator: ", "))")
 
         for char in characteristics {
             switch char.uuid {
             case SiBionicsUUID.notify:
                 notifyCharacteristic = char
-                logger.info("SiBionics: found FF31 notify characteristic")
+                dlog("[SiBionics] found FF31 (notify)")
             case SiBionicsUUID.write:
                 writeCharacteristic = char
-                logger.info("SiBionics: found FF32 write characteristic")
+                // Auto-detect write type from characteristic properties (matching Android behavior)
+                if char.properties.contains(.writeWithoutResponse) {
+                    writeType = .withoutResponse
+                    dlog("[SiBionics] found FF32 (write, type=withoutResponse)")
+                } else {
+                    writeType = .withResponse
+                    dlog("[SiBionics] found FF32 (write, type=withResponse)")
+                }
             default:
-                logger.info("SiBionics: found other characteristic \(char.uuid)")
+                dlog("[SiBionics] found other char: \(char.uuid)")
             }
         }
 
         // Verify we found both required characteristics
         guard notifyCharacteristic != nil else {
-            logger.error("SiBionics: FF31 notify characteristic not found")
+            dlog("[SiBionics] ERROR: FF31 notify characteristic not found")
             phase = .error("Notify characteristic not found")
             onError?("SiBionics notify characteristic (FF31) not found")
             return
         }
 
         guard writeCharacteristic != nil else {
-            logger.error("SiBionics: FF32 write characteristic not found")
+            dlog("[SiBionics] ERROR: FF32 write characteristic not found")
             phase = .error("Write characteristic not found")
             onError?("SiBionics write characteristic (FF32) not found")
             return
@@ -576,27 +1094,27 @@ extension SiBionicsSensorManager: CBPeripheralDelegate {
 
         // Enable notifications on FF31
         phase = .enablingNotifications
+        dlog("[SiBionics] enabling notifications on FF31")
         peripheral.setNotifyValue(true, for: notifyCharacteristic!)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         if let error = error {
-            logger.error("SiBionics: notification state error for \(characteristic.uuid): \(error.localizedDescription)")
+            dlog("[SiBionics] notification state ERROR for \(characteristic.uuid): \(error.localizedDescription)")
             phase = .error("Failed to enable notifications")
             onError?("Failed to enable notifications on \(characteristic.uuid)")
             return
         }
 
         if characteristic.uuid == SiBionicsUUID.notify && characteristic.isNotifying {
-            logger.info("SiBionics: notifications enabled on FF31 — starting auth")
-            // Notifications enabled — start the handshake
-            sendAuthPacket()
+            dlog("[SiBionics] notifications enabled on FF31 — starting protocol probe")
+            startProtocolProbe()
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let data = characteristic.value, error == nil else {
-            logger.error("SiBionics: read error: \(error?.localizedDescription ?? "unknown")")
+            dlog("[SiBionics] read ERROR: \(error?.localizedDescription ?? "unknown")")
             return
         }
 
@@ -604,31 +1122,12 @@ extension SiBionicsSensorManager: CBPeripheralDelegate {
             return
         }
 
-        // Parse the encrypted packet
-        let result = SiBionicsPacketParser.parse(encrypted: data)
-
-        switch result {
-        case .handshake(let responseType):
-            dlog("[SiBionics] handshake response: \(responseType) (phase: \(phase))")
-            handleHandshakeResponse(responseType)
-
-        case .glucoseData(let entries):
-            if !entries.isEmpty {
-                dlog("[SiBionics] received \(entries.count) glucose entries, latest: \(entries.last?.glucoseMgdL ?? 0) mg/dL, index: \(entries.last?.index ?? 0)")
-            }
-            processGlucoseData(entries)
-
-        case .checksumError:
-            logger.warning("SiBionics: checksum error on \(data.count)-byte packet")
-
-        case .unknown(let plaintext):
-            logger.info("SiBionics: unknown packet type, \(plaintext.count) bytes")
-        }
+        handleIncomingPacket(data)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error = error {
-            logger.error("SiBionics: write error for \(characteristic.uuid): \(error.localizedDescription)")
+            dlog("[SiBionics] write ERROR for \(characteristic.uuid): \(error.localizedDescription)")
             // Don't fail hard — the sensor might still respond
         }
     }

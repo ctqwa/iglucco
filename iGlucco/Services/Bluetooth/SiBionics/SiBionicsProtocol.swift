@@ -470,6 +470,188 @@ enum SiBionicsPacketBuilder {
     }
 }
 
+// MARK: - Chinese Protocol Packet Builder
+
+/// Builds packets for the Chinese SiBionics protocol variant.
+///
+/// Chinese SiBionics sensors use a completely different protocol from V120 (EU/GS3/Hematonix):
+/// - NO RC4 encryption (plaintext packets)
+/// - NO auth/activation/time sync handshake
+/// - Different packet format: AA 55 header, big-endian fields, 14-byte entries
+/// - Data request sent immediately after enabling notifications
+enum SiBionicsChinesePacketBuilder {
+
+    /// Build a Chinese-format data request packet (20 bytes, NOT encrypted).
+    ///
+    /// Layout:
+    /// [0..2] = AA 55 07   (header/start marker)
+    /// [3..4] = index       (u16 LE — last known reading index)
+    /// [5..10] = MAC[5..0]  (6-byte reversed MAC address)
+    /// [11..18] = 0x00 * 8  (8 zero bytes)
+    /// [19] = checksum      (two's complement of sum of bytes [0..18])
+    ///
+    /// - Parameters:
+    ///   - lastIndex: Last known reading index (for resuming from where we left off)
+    ///   - macAddress: 6-byte sensor BLE MAC address (will be reversed in packet)
+    static func buildDataRequestPacket(lastIndex: UInt16, macAddress: [UInt8]) -> [UInt8] {
+        var packet = [UInt8](repeating: 0, count: 20)
+
+        // Header: AA 55 07
+        packet[0] = 0xAA
+        packet[1] = 0x55
+        packet[2] = 0x07
+
+        // Index (u16 LE)
+        packet[3] = UInt8(lastIndex & 0xFF)
+        packet[4] = UInt8((lastIndex >> 8) & 0xFF)
+
+        // Reversed MAC address (6 bytes)
+        let mac = macAddress.count == 6 ? macAddress : [UInt8](repeating: 0, count: 6)
+        for i in 0..<6 {
+            packet[5 + i] = mac[5 - i]
+        }
+
+        // 8 zero bytes at [11..18] — already zero from initialization
+
+        // Checksum: two's complement of sum of bytes [0..18]
+        var sum: UInt8 = 0
+        for i in 0..<19 {
+            sum = sum &+ packet[i]
+        }
+        packet[19] = (~sum) &+ 1
+
+        return packet  // NOT encrypted — Chinese protocol is plaintext
+    }
+}
+
+// MARK: - Chinese Protocol Packet Parser
+
+/// Parses response packets from Chinese SiBionics sensors.
+///
+/// Chinese SiBionics responses:
+/// - Start with AA 55 09 header
+/// - Contain 14-byte entries (NOT 8-byte like V120)
+/// - Fields are big-endian (NOT little-endian like V120)
+/// - NOT RC4-encrypted
+/// - Timing relative to phone's current time (addtime - numOfUnreceived * 60)
+enum SiBionicsChinesePacketParser {
+
+    /// A parsed entry from a Chinese SiBionics data packet.
+    struct ChineseGlucoseEntry {
+        let index: UInt16
+        let rawTemperature: UInt16   // raw temp / 10.0 = °C
+        let rawImpedance: UInt16     // "electric" — raw impedance
+        let rawGlucose: UInt16       // raw glucose / 10.0 = mmol/L
+        let status: UInt16
+        let numOfUnreceived: UInt16  // how many readings since last received
+        let addtime: UInt16          // time offset
+
+        /// Glucose in mmol/L
+        var glucoseMmolL: Float { Float(rawGlucose) / 10.0 }
+
+        /// Glucose in mg/dL
+        var glucoseMgdL: Float { glucoseMmolL * 18.0182 }
+
+        /// Temperature in °C
+        var temperatureC: Float { Float(rawTemperature) / 10.0 }
+
+        /// Whether this is a live (current) reading vs historical
+        var isLive: Bool { numOfUnreceived == 0 }
+
+        /// Compute the event time relative to the current time
+        func eventTime(now: Date) -> Date {
+            let offset = Int(addtime) - Int(numOfUnreceived) * 60
+            return now.addingTimeInterval(TimeInterval(offset))
+        }
+    }
+
+    /// Result of parsing a Chinese protocol packet.
+    enum ParseResult {
+        /// Glucose data entries
+        case glucoseData([ChineseGlucoseEntry])
+        /// V120 auth required — sensor responded with RC4-encrypted handshake
+        /// (sensor is NOT Chinese, switch to V120 protocol)
+        case v120AuthRequired
+        /// Checksum error
+        case checksumError
+        /// Unknown/unrecognized packet
+        case unknown([UInt8])
+    }
+
+    /// The RC4-encrypted "auth required" marker that a V120 sensor sends back
+    /// when it receives a Chinese-format request.
+    /// Plaintext [04 00 00 00 FC] → RC4-encrypted → [23 F7 6F D9 F4]
+    private static let v120AuthMarker: [UInt8] = [0x23, 0xF7, 0x6F, 0xD9, 0xF4]
+
+    /// Parse a raw (NOT decrypted) BLE notification from a Chinese SiBionics sensor.
+    ///
+    /// Chinese packets are NOT RC4-encrypted. The raw bytes are the plaintext.
+    static func parse(rawData: Data, now: Date = Date()) -> ParseResult {
+        let bytes = [UInt8](rawData)
+        guard !bytes.isEmpty else { return .unknown([]) }
+
+        // Check for V120 auth marker (sensor is not Chinese, needs V120 protocol)
+        if bytes.count == v120AuthMarker.count && bytes == v120AuthMarker {
+            return .v120AuthRequired
+        }
+
+        // Chinese data packets start with AA 55 09
+        guard bytes.count >= 4,
+              bytes[0] == 0xAA, bytes[1] == 0x55, bytes[2] == 0x09 else {
+            return .unknown(bytes)
+        }
+
+        // Verify checksum: two's complement sum of all bytes [0..len-2], compare to last byte
+        let len = bytes.count
+        var sum: UInt8 = 0
+        for i in 0..<(len - 1) {
+            sum = sum &+ bytes[i]
+        }
+        let expectedChecksum = (~sum) &+ 1
+        guard bytes[len - 1] == expectedChecksum else {
+            return .checksumError
+        }
+
+        // data[3] = number of 14-byte entries
+        let entryCount = Int(bytes[3])
+        guard entryCount >= 0 else { return .glucoseData([]) }
+
+        // Validate size: 4 header + entryCount * 14 + 1 checksum
+        let expectedSize = 4 + entryCount * 14 + 1
+        guard bytes.count >= expectedSize else {
+            return .unknown(bytes)
+        }
+
+        var entries: [ChineseGlucoseEntry] = []
+        entries.reserveCapacity(entryCount)
+
+        for i in 0..<entryCount {
+            let offset = 4 + i * 14
+            // All fields are big-endian u16
+            let index = (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
+            let rawTemp = (UInt16(bytes[offset + 2]) << 8) | UInt16(bytes[offset + 3])
+            let rawImpedance = (UInt16(bytes[offset + 4]) << 8) | UInt16(bytes[offset + 5])
+            let rawGlucose = (UInt16(bytes[offset + 6]) << 8) | UInt16(bytes[offset + 7])
+            let status = (UInt16(bytes[offset + 8]) << 8) | UInt16(bytes[offset + 9])
+            let numOfUnreceived = (UInt16(bytes[offset + 10]) << 8) | UInt16(bytes[offset + 11])
+            let addtime = (UInt16(bytes[offset + 12]) << 8) | UInt16(bytes[offset + 13])
+
+            let entry = ChineseGlucoseEntry(
+                index: index,
+                rawTemperature: rawTemp,
+                rawImpedance: rawImpedance,
+                rawGlucose: rawGlucose,
+                status: status,
+                numOfUnreceived: numOfUnreceived,
+                addtime: addtime
+            )
+            entries.append(entry)
+        }
+
+        return .glucoseData(entries)
+    }
+}
+
 // MARK: - Packet Parser
 
 /// Parses decrypted SiBionics response packets.

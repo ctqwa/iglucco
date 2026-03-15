@@ -49,7 +49,7 @@ enum SensorType: String, CaseIterable, Codable, Identifiable {
         case .libre2: return 14
         case .libre3: return 14
         case .dexcomG7: return 10
-        case .sibionics: return 14
+        case .sibionics: return 24
         case .aidex: return 15
         case .accuChek: return 14
         case .careSensAir: return 14

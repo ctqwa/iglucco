@@ -1099,6 +1099,27 @@ extension BLEManager: CBCentralManagerDelegate {
         if !discoveredDevices.contains(where: { $0.id == device.id }) {
             discoveredDevices.append(device)
             logger.info("Discovered: \(name) (RSSI: \(RSSI.intValue), type: \(sensorType?.displayName ?? "unknown"))")
+
+            if sensorType == .sibionics {
+                let serviceList = serviceUUIDs.map(\.uuidString).joined(separator: ", ")
+                dlog("BLE: SiBionics advertisement \(name) services=[\(serviceList)]")
+
+                if let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data {
+                    let hex = manufacturerData.map { String(format: "%02X", $0) }.joined(separator: " ")
+                    dlog("BLE: SiBionics manufacturer data (\(manufacturerData.count) bytes): \(hex)")
+                } else {
+                    dlog("BLE: SiBionics advertisement has no manufacturer data")
+                }
+
+                if let serviceData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data], !serviceData.isEmpty {
+                    for (uuid, data) in serviceData {
+                        let hex = data.map { String(format: "%02X", $0) }.joined(separator: " ")
+                        dlog("BLE: SiBionics service data \(uuid.uuidString) (\(data.count) bytes): \(hex)")
+                    }
+                } else {
+                    dlog("BLE: SiBionics advertisement has no service data")
+                }
+            }
         }
     }
 

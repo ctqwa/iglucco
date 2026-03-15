@@ -729,6 +729,394 @@ final class SiBionicsUUIDTests: XCTestCase {
 
 // MARK: - Device Detection Tests
 
+// MARK: - Chinese Packet Builder Tests
+
+final class SiBionicsChinesePacketBuilderTests: XCTestCase {
+
+    /// Packet should always be 20 bytes
+    func testPacketSize() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0, macAddress: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        )
+        XCTAssertEqual(packet.count, 20, "Chinese data request must be exactly 20 bytes")
+    }
+
+    /// Packet starts with AA 55 07 header
+    func testPacketHeader() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0, macAddress: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        )
+        XCTAssertEqual(packet[0], 0xAA)
+        XCTAssertEqual(packet[1], 0x55)
+        XCTAssertEqual(packet[2], 0x07)
+    }
+
+    /// Index is stored as u16 LE at bytes 3-4
+    func testPacketIndex() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0x1234, macAddress: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        )
+        XCTAssertEqual(packet[3], 0x34, "Index low byte")
+        XCTAssertEqual(packet[4], 0x12, "Index high byte")
+    }
+
+    /// Index 0 stored correctly
+    func testPacketIndexZero() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0, macAddress: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        )
+        XCTAssertEqual(packet[3], 0x00)
+        XCTAssertEqual(packet[4], 0x00)
+    }
+
+    /// MAC address is reversed in the packet
+    func testPacketMACReversed() {
+        let mac: [UInt8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0, macAddress: mac
+        )
+        // MAC reversed: [5..10] = MAC[5], MAC[4], MAC[3], MAC[2], MAC[1], MAC[0]
+        XCTAssertEqual(packet[5], 0x66)
+        XCTAssertEqual(packet[6], 0x55)
+        XCTAssertEqual(packet[7], 0x44)
+        XCTAssertEqual(packet[8], 0x33)
+        XCTAssertEqual(packet[9], 0x22)
+        XCTAssertEqual(packet[10], 0x11)
+    }
+
+    /// Bytes [11..18] are all zero
+    func testPacketZeroPadding() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0, macAddress: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+        )
+        for i in 11..<19 {
+            XCTAssertEqual(packet[i], 0x00, "Byte \(i) should be 0x00")
+        }
+    }
+
+    /// Checksum: two's complement of sum of bytes [0..18]
+    func testPacketChecksum() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 42, macAddress: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+        )
+        var sum: UInt8 = 0
+        for i in 0..<19 {
+            sum = sum &+ packet[i]
+        }
+        let expected = (~sum) &+ 1
+        XCTAssertEqual(packet[19], expected, "Checksum should be two's complement of bytes [0..18]")
+    }
+
+    /// Checksum verifies: sum of all 20 bytes == 0 mod 256
+    func testPacketChecksumVerifies() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 100, macAddress: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        )
+        var total: UInt8 = 0
+        for b in packet {
+            total = total &+ b
+        }
+        XCTAssertEqual(total, 0, "Sum of all bytes should be 0 mod 256")
+    }
+
+    /// Zeroed MAC is used when macAddress has wrong length
+    func testPacketInvalidMACFallback() {
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0, macAddress: [0x11, 0x22]  // Too short
+        )
+        // Should use zeroed MAC
+        for i in 5...10 {
+            XCTAssertEqual(packet[i], 0x00, "Byte \(i) should be 0x00 for invalid MAC fallback")
+        }
+        // Packet should still be valid
+        XCTAssertEqual(packet.count, 20)
+        var total: UInt8 = 0
+        for b in packet { total = total &+ b }
+        XCTAssertEqual(total, 0, "Checksum should still verify")
+    }
+
+    /// Full known-good packet (hand-computed)
+    func testPacketKnownGood() {
+        // index=0, MAC=all zeros -> packet is AA 55 07 00 00 00*6 00*8 checksum
+        let packet = SiBionicsChinesePacketBuilder.buildDataRequestPacket(
+            lastIndex: 0, macAddress: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        )
+        // Sum of header bytes: 0xAA + 0x55 + 0x07 = 0x06 (mod 256)
+        // Everything else is 0, so checksum = twos_complement(0x06) = 0xFA
+        XCTAssertEqual(packet[19], 0xFA, "Checksum for all-zero payload should be 0xFA")
+    }
+}
+
+// MARK: - Chinese Packet Parser Tests
+
+final class SiBionicsChinesePacketParserTests: XCTestCase {
+
+    /// Helper: build a Chinese data response packet with the given entries
+    private func makeChinesePacket(
+        entries: [(index: UInt16, temp: UInt16, impedance: UInt16, glucose: UInt16,
+                   status: UInt16, numUnreceived: UInt16, addtime: UInt16)]
+    ) -> Data {
+        let entryCount = entries.count
+        let totalLen = 4 + entryCount * 14 + 1  // header(4) + entries + checksum(1)
+        var packet = [UInt8](repeating: 0, count: totalLen)
+
+        // Header: AA 55 09 count
+        packet[0] = 0xAA
+        packet[1] = 0x55
+        packet[2] = 0x09
+        packet[3] = UInt8(entryCount)
+
+        for (i, entry) in entries.enumerated() {
+            let offset = 4 + i * 14
+            // All fields big-endian u16
+            packet[offset]     = UInt8((entry.index >> 8) & 0xFF)
+            packet[offset + 1] = UInt8(entry.index & 0xFF)
+            packet[offset + 2] = UInt8((entry.temp >> 8) & 0xFF)
+            packet[offset + 3] = UInt8(entry.temp & 0xFF)
+            packet[offset + 4] = UInt8((entry.impedance >> 8) & 0xFF)
+            packet[offset + 5] = UInt8(entry.impedance & 0xFF)
+            packet[offset + 6] = UInt8((entry.glucose >> 8) & 0xFF)
+            packet[offset + 7] = UInt8(entry.glucose & 0xFF)
+            packet[offset + 8] = UInt8((entry.status >> 8) & 0xFF)
+            packet[offset + 9] = UInt8(entry.status & 0xFF)
+            packet[offset + 10] = UInt8((entry.numUnreceived >> 8) & 0xFF)
+            packet[offset + 11] = UInt8(entry.numUnreceived & 0xFF)
+            packet[offset + 12] = UInt8((entry.addtime >> 8) & 0xFF)
+            packet[offset + 13] = UInt8(entry.addtime & 0xFF)
+        }
+
+        // Checksum: two's complement of sum of bytes [0..len-2]
+        var sum: UInt8 = 0
+        for i in 0..<(totalLen - 1) {
+            sum = sum &+ packet[i]
+        }
+        packet[totalLen - 1] = (~sum) &+ 1
+
+        return Data(packet)
+    }
+
+    /// Parse a single-entry Chinese glucose packet
+    func testParseSingleEntry() {
+        let now = Date()
+        let data = makeChinesePacket(entries: [
+            (index: 100, temp: 360, impedance: 500, glucose: 72, status: 0, numUnreceived: 0, addtime: 0)
+        ])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data, now: now)
+
+        if case .glucoseData(let entries) = result {
+            XCTAssertEqual(entries.count, 1)
+            let e = entries[0]
+            XCTAssertEqual(e.index, 100)
+            XCTAssertEqual(e.rawTemperature, 360)
+            XCTAssertEqual(e.rawImpedance, 500)
+            XCTAssertEqual(e.rawGlucose, 72)
+            XCTAssertEqual(e.status, 0)
+            XCTAssertEqual(e.numOfUnreceived, 0)
+            XCTAssertEqual(e.addtime, 0)
+            XCTAssertTrue(e.isLive, "numOfUnreceived=0 means live reading")
+            XCTAssertEqual(e.glucoseMmolL, 7.2, accuracy: 0.01)
+            XCTAssertEqual(e.glucoseMgdL, 7.2 * 18.0182, accuracy: 0.1)
+            XCTAssertEqual(e.temperatureC, 36.0, accuracy: 0.01)
+        } else {
+            XCTFail("Expected .glucoseData, got \(result)")
+        }
+    }
+
+    /// Parse multiple entries
+    func testParseMultipleEntries() {
+        let data = makeChinesePacket(entries: [
+            (index: 200, temp: 360, impedance: 500, glucose: 70, status: 0, numUnreceived: 3, addtime: 180),
+            (index: 201, temp: 361, impedance: 501, glucose: 72, status: 0, numUnreceived: 2, addtime: 120),
+            (index: 202, temp: 362, impedance: 502, glucose: 75, status: 0, numUnreceived: 0, addtime: 0),
+        ])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data)
+
+        if case .glucoseData(let entries) = result {
+            XCTAssertEqual(entries.count, 3)
+            XCTAssertEqual(entries[0].index, 200)
+            XCTAssertEqual(entries[0].rawGlucose, 70)
+            XCTAssertFalse(entries[0].isLive, "numOfUnreceived=3 means historical")
+            XCTAssertEqual(entries[1].index, 201)
+            XCTAssertEqual(entries[1].rawGlucose, 72)
+            XCTAssertEqual(entries[2].index, 202)
+            XCTAssertEqual(entries[2].rawGlucose, 75)
+            XCTAssertTrue(entries[2].isLive, "Last entry numOfUnreceived=0 means live")
+        } else {
+            XCTFail("Expected .glucoseData, got \(result)")
+        }
+    }
+
+    /// Parse empty data response (0 entries, header only + checksum)
+    func testParseEmptyPacket() {
+        let data = makeChinesePacket(entries: [])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data)
+
+        if case .glucoseData(let entries) = result {
+            XCTAssertTrue(entries.isEmpty, "0-entry packet should produce empty array")
+        } else {
+            XCTFail("Expected .glucoseData([]), got \(result)")
+        }
+    }
+
+    /// Corrupted checksum should return .checksumError
+    func testParseCorruptedChecksum() {
+        var data = [UInt8](makeChinesePacket(entries: [
+            (index: 100, temp: 360, impedance: 500, glucose: 72, status: 0, numUnreceived: 0, addtime: 0)
+        ]))
+        data[data.count - 1] ^= 0xFF  // Corrupt checksum
+        let result = SiBionicsChinesePacketParser.parse(rawData: Data(data))
+
+        if case .checksumError = result {
+            // Expected
+        } else {
+            XCTFail("Expected .checksumError, got \(result)")
+        }
+    }
+
+    /// V120 auth marker should return .v120AuthRequired
+    func testParseV120AuthMarker() {
+        let marker: [UInt8] = [0x23, 0xF7, 0x6F, 0xD9, 0xF4]
+        let result = SiBionicsChinesePacketParser.parse(rawData: Data(marker))
+
+        if case .v120AuthRequired = result {
+            // Expected
+        } else {
+            XCTFail("Expected .v120AuthRequired, got \(result)")
+        }
+    }
+
+    /// Non-AA55 packet should return .unknown
+    func testParseNonChinesePacket() {
+        let data: [UInt8] = [0x01, 0x02, 0x03, 0x04, 0x05]
+        let result = SiBionicsChinesePacketParser.parse(rawData: Data(data))
+
+        if case .unknown(let bytes) = result {
+            XCTAssertEqual(bytes, data)
+        } else {
+            XCTFail("Expected .unknown, got \(result)")
+        }
+    }
+
+    /// Empty data should return .unknown
+    func testParseEmptyData() {
+        let result = SiBionicsChinesePacketParser.parse(rawData: Data())
+
+        if case .unknown(let bytes) = result {
+            XCTAssertTrue(bytes.isEmpty)
+        } else {
+            XCTFail("Expected .unknown([]), got \(result)")
+        }
+    }
+
+    /// Truncated packet (header claims entries but data too short) should return .unknown
+    func testParseTruncatedPacket() {
+        // Header says 2 entries but only 1 entry worth of data
+        var data: [UInt8] = [0xAA, 0x55, 0x09, 0x02]
+        // Only 14 bytes of entry data (need 28)
+        data += [UInt8](repeating: 0x00, count: 14)
+        // Add checksum
+        var sum: UInt8 = 0
+        for b in data { sum = sum &+ b }
+        data.append((~sum) &+ 1)
+
+        let result = SiBionicsChinesePacketParser.parse(rawData: Data(data))
+
+        if case .unknown = result {
+            // Expected — packet too short for claimed entry count
+        } else {
+            XCTFail("Expected .unknown for truncated packet, got \(result)")
+        }
+    }
+
+    /// Big-endian field parsing: index 0x0100 should be 256, not 1
+    func testBigEndianParsing() {
+        let data = makeChinesePacket(entries: [
+            (index: 256, temp: 370, impedance: 1000, glucose: 100, status: 1, numUnreceived: 5, addtime: 300)
+        ])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data)
+
+        if case .glucoseData(let entries) = result {
+            let e = entries[0]
+            XCTAssertEqual(e.index, 256)
+            XCTAssertEqual(e.rawTemperature, 370)
+            XCTAssertEqual(e.rawImpedance, 1000)
+            XCTAssertEqual(e.rawGlucose, 100)
+            XCTAssertEqual(e.status, 1)
+            XCTAssertEqual(e.numOfUnreceived, 5)
+            XCTAssertEqual(e.addtime, 300)
+        } else {
+            XCTFail("Expected .glucoseData, got \(result)")
+        }
+    }
+
+    /// Event time calculation: eventTime = now + (addtime - numOfUnreceived * 60)
+    func testEventTimeCalculation() {
+        let now = Date(timeIntervalSince1970: 1700000000)
+        let data = makeChinesePacket(entries: [
+            // Live reading: numOfUnreceived=0, addtime=0 -> offset=0
+            (index: 1, temp: 360, impedance: 500, glucose: 72, status: 0, numUnreceived: 0, addtime: 0),
+        ])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data, now: now)
+
+        if case .glucoseData(let entries) = result {
+            let e = entries[0]
+            let eventTime = e.eventTime(now: now)
+            XCTAssertEqual(eventTime.timeIntervalSince1970, 1700000000, accuracy: 0.01,
+                           "Live reading (addtime=0, numOfUnreceived=0) should have eventTime = now")
+        } else {
+            XCTFail("Expected .glucoseData, got \(result)")
+        }
+    }
+
+    /// Event time for historical reading: numOfUnreceived=5, addtime=300
+    func testEventTimeHistorical() {
+        let now = Date(timeIntervalSince1970: 1700000000)
+        let data = makeChinesePacket(entries: [
+            (index: 1, temp: 360, impedance: 500, glucose: 72, status: 0, numUnreceived: 5, addtime: 300),
+        ])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data, now: now)
+
+        if case .glucoseData(let entries) = result {
+            let e = entries[0]
+            // offset = addtime - numOfUnreceived * 60 = 300 - 300 = 0
+            let eventTime = e.eventTime(now: now)
+            XCTAssertEqual(eventTime.timeIntervalSince1970, 1700000000, accuracy: 0.01)
+        } else {
+            XCTFail("Expected .glucoseData, got \(result)")
+        }
+    }
+
+    /// High glucose value: 300 = 30.0 mmol/L
+    func testHighGlucose() {
+        let data = makeChinesePacket(entries: [
+            (index: 1, temp: 360, impedance: 500, glucose: 300, status: 0, numUnreceived: 0, addtime: 0),
+        ])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data)
+
+        if case .glucoseData(let entries) = result {
+            XCTAssertEqual(entries[0].glucoseMmolL, 30.0, accuracy: 0.01)
+        } else {
+            XCTFail("Expected .glucoseData, got \(result)")
+        }
+    }
+
+    /// Low glucose value: 20 = 2.0 mmol/L
+    func testLowGlucose() {
+        let data = makeChinesePacket(entries: [
+            (index: 1, temp: 360, impedance: 500, glucose: 20, status: 0, numUnreceived: 0, addtime: 0),
+        ])
+        let result = SiBionicsChinesePacketParser.parse(rawData: data)
+
+        if case .glucoseData(let entries) = result {
+            XCTAssertEqual(entries[0].glucoseMmolL, 2.0, accuracy: 0.01)
+        } else {
+            XCTFail("Expected .glucoseData, got \(result)")
+        }
+    }
+}
+
+// MARK: - Device Detection Tests
+
 final class SiBionicsDeviceDetectionTests: XCTestCase {
 
     func testKnownSiBionicsNames() {

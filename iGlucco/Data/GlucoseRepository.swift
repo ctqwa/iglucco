@@ -268,16 +268,19 @@ final class GlucoseRepository: ObservableObject {
             // Update mutable fields
             existing.sensorStatus = info.status
             existing.batteryLevel = info.batteryLevel
-            // Update start date if the new info has a verified date and the existing one doesn't,
-            // or if the existing date is unverified (was set from Date() at connect time).
-            if info.startDateVerified && !existing.startDateVerified {
-                dlog("[GlucoseRepository] addSensor UPSERT: serial=\(serial), UPDATING startDate from \(existing.startDate) (unverified) to \(info.startDate) (verified)")
+            let startDelta = abs(existing.startDate.timeIntervalSince(info.startDate))
+            let endDelta = abs(existing.expectedEndDate.timeIntervalSince(info.expectedEndDate))
+            let shouldUpdateDates = info.startDateVerified && (
+                !existing.startDateVerified || startDelta > 60 || endDelta > 60
+            )
+
+            if shouldUpdateDates {
+                dlog("[GlucoseRepository] addSensor UPSERT: serial=\(serial), UPDATING dates start \(existing.startDate) -> \(info.startDate), end \(existing.expectedEndDate) -> \(info.expectedEndDate), verified=\(existing.startDateVerified) -> true")
                 existing.startDate = info.startDate
                 existing.startDateVerified = true
-                // Recalculate expected end date based on the verified start
                 existing.expectedEndDate = info.expectedEndDate
             } else {
-                dlog("[GlucoseRepository] addSensor UPSERT: serial=\(serial), preserved startDate=\(existing.startDate), status=\(info.status)")
+                dlog("[GlucoseRepository] addSensor UPSERT: serial=\(serial), preserved startDate=\(existing.startDate), expectedEndDate=\(existing.expectedEndDate), status=\(info.status)")
             }
         } else {
             // New sensor — insert with the provided dates

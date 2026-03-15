@@ -294,7 +294,7 @@ final class SensorViewModel: ObservableObject {
 
         // If the device has a sensor type, register it
         if let sensorType = device.sensorType {
-            let info = SensorInfo(serial: device.name, type: sensorType)
+            let info = SensorInfo(serial: device.name, type: sensorType, startDateVerified: false)
             repository.addSensor(info)
         }
     }
@@ -339,7 +339,8 @@ final class SensorViewModel: ObservableObject {
             serial: result.sensorSerial,
             type: result.sensorType,
             status: .active,
-            startDate: result.startDate ?? Date()
+            startDate: result.startDate ?? Date(),
+            startDateVerified: result.startDate != nil
         )
         repository.addSensor(info)
 
