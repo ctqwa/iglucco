@@ -463,8 +463,11 @@ final class SiBionicsAlgorithmContext {
             )
             let correctedRaw = snapshot.currentCorrection.update(currentRaw: rawMmol, index: indexMinusOne)
 
-            if (abnormalFlags & 0x33) != 0 {
-                return nil
+            if (abnormalFlags & 0x30) != 0 {
+                if let lastDisplay = snapshot.lastDisplayMmol, lastDisplay > 0 {
+                    return quantize(lastDisplay)
+                }
+                return quantize(correctedRaw)
             }
 
             let filteredRaw = snapshot.kalman.update(measurement: correctedRaw, index: index)
