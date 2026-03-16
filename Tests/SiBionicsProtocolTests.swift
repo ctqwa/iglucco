@@ -1253,6 +1253,29 @@ final class SiBionicsAlgorithmWrapperTests: XCTestCase {
         XCTAssertGreaterThan(first, 7.0)
         XCTAssertEqual(first, second, accuracy: 0.001)
     }
+
+    func testNativeLikeCurrentCorrectionClampsHugePositiveJump() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-CORR-UP")
+        context.reset()
+        context.configure(shortCode: "GEPD802J", sensitivity: 1.27)
+
+        _ = context.process(rawMmol: 4.0, temperatureC: 35.0, index: 0, mode: .live)
+        _ = context.process(rawMmol: 4.1, temperatureC: 35.0, index: 1, mode: .live)
+        let value = context.process(rawMmol: 60.0, temperatureC: 35.0, index: 5, mode: .live)
+
+        XCTAssertLessThan(value, 15.0)
+    }
+
+    func testAbnormalJudgementSuppressesExtremeLowCurrentCandidate() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-ABNORMAL")
+        context.reset()
+        context.configure(shortCode: "GEPD802J", sensitivity: 1.27)
+        context.seedLivePollDeltaMmol(2.0)
+
+        let value = context.process(rawMmol: 0.4, temperatureC: 35.0, index: 120, mode: .live)
+
+        XCTAssertGreaterThan(value, 2.0)
+    }
 }
 
 final class SiBionicsShortCodeTests: XCTestCase {

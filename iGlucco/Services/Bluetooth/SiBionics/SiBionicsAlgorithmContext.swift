@@ -84,6 +84,138 @@ private struct SiDeconvolutionState: Codable {
     }
 }
 
+private struct SiCurrentCorrectionState: Codable {
+    var olderRaw: Float = 0
+    var previousRaw: Float = 0
+    var currentRaw: Float = 0
+    var previousCorrectedRaw: Float = 0
+
+    mutating func update(currentRaw: Float, index: Int) -> Float {
+        let older = previousRaw
+        let previous = self.currentRaw
+
+        olderRaw = older
+        previousRaw = previous
+        self.currentRaw = currentRaw
+
+        guard index >= 1 else {
+            previousCorrectedRaw = currentRaw
+            return currentRaw
+        }
+
+        let reference = max(previousCorrectedRaw == 0 ? currentRaw : previousCorrectedRaw, 1)
+        let threshold = reference * 10
+        let previousDelta = currentRaw - previous
+        let olderDelta = currentRaw - older
+
+        guard abs(previousDelta) > threshold || abs(olderDelta) > threshold else {
+            previousCorrectedRaw = currentRaw
+            return currentRaw
+        }
+
+        let corrected: Float
+        if previousDelta > threshold || olderDelta > threshold {
+            corrected = previous + 1
+        } else if previousDelta <= -threshold || olderDelta <= -threshold {
+            if abs(olderDelta) < 3 {
+                self.currentRaw = older
+                corrected = older
+            } else {
+                corrected = previous - 1
+            }
+        } else {
+            corrected = currentRaw
+        }
+
+        previousCorrectedRaw = corrected
+        return corrected
+    }
+}
+
+private struct SiCurrentJudgmentState: Codable {
+    var previousCurrent: Float = 0
+    var lastCurrent: Float = 0
+    var variance: Float = 0
+    var currentFlag = 0
+    var lastAbnormalCurrent: Float = 0
+
+    mutating func evaluate(current: Float, index: Int) -> Int {
+        let diff = abs(previousCurrent - current)
+        let mean = 0.5 * (lastCurrent + current)
+        let varianceCandidate = 0.5 * (((lastCurrent - mean) * (lastCurrent - mean)) + ((current - mean) * (current - mean)))
+
+        let earlyHighFlag = index < 60 && current > 70
+        var nextFlag = earlyHighFlag ? 1 : 0
+
+        if diff > 3.5 && varianceCandidate > 1 && index >= 21 && nextFlag == 0 {
+            nextFlag = 1
+        }
+
+        if current < 1 && index > 59 {
+            nextFlag = 1
+        }
+
+        if nextFlag == 0,
+           currentFlag == 1,
+           lastAbnormalCurrent > 0,
+           index >= 21,
+           lastAbnormalCurrent < current {
+            nextFlag = 1
+        }
+
+        if nextFlag == 1 {
+            lastAbnormalCurrent = current
+        } else if index <= 20, current < 10, lastAbnormalCurrent < current {
+            lastAbnormalCurrent = current
+        }
+
+        previousCurrent = current
+        lastCurrent = current
+        variance = varianceCandidate
+        currentFlag = nextFlag
+        return nextFlag
+    }
+}
+
+private struct SiAbnormalJudgementState: Codable {
+    static let capacity = 14
+
+    var current = SiCurrentJudgmentState()
+    var recentCurrentFlags: [Int] = []
+    var zeroCurrentStreak = 0
+
+    mutating func evaluate(current rawMmol: Float, temperatureC: Float, index: Int) -> Int {
+        let currentFlag = current.evaluate(current: rawMmol, index: index)
+        recentCurrentFlags.append(currentFlag)
+        if recentCurrentFlags.count > Self.capacity {
+            recentCurrentFlags.removeFirst(recentCurrentFlags.count - Self.capacity)
+        }
+
+        if rawMmol == 0 {
+            zeroCurrentStreak += 1
+        } else {
+            zeroCurrentStreak = 0
+        }
+
+        var result = 0
+        if temperatureC < 10 {
+            result |= 0x01
+        } else if temperatureC > 42 {
+            result |= 0x02
+        }
+
+        if zeroCurrentStreak >= 2 {
+            result |= 0x10
+        }
+
+        if recentCurrentFlags.filter({ $0 == 1 }).count >= 7 {
+            result |= 0x20
+        }
+
+        return result
+    }
+}
+
 private struct SiTrendState: Codable {
     static let capacity = 6
     var recent: [Float] = []
@@ -104,6 +236,8 @@ private struct SiCalibrationState: Codable {
 
 private struct SiBionicsAlgorithmSnapshot: Codable {
     var livePollDeltaMmol: Float = 0
+    var abnormalJudgement = SiAbnormalJudgementState()
+    var currentCorrection = SiCurrentCorrectionState()
     var kalman = SiKalmanState()
     var temperature = SiTemperatureState()
     var deconvolution = SiDeconvolutionState()
@@ -121,10 +255,11 @@ enum SiBionicsAlgorithmMode {
 
 final class SiBionicsAlgorithmContext {
     private static let defaults = UserDefaults.standard
-    private static let keyPrefix = "sibionics_algorithm_context_v12_"
+    private static let keyPrefix = "sibionics_algorithm_context_v13_"
     private static let empiricalLowRangeRawThreshold: Float = 2.5
     private static let seededDeltaWarmupSamples = 12
     private static let historicalKeyPrefixes = [
+        "sibionics_algorithm_context_v13_",
         "sibionics_algorithm_context_v12_",
         "sibionics_algorithm_context_v11_",
         "sibionics_algorithm_context_v10_",
@@ -316,11 +451,23 @@ final class SiBionicsAlgorithmContext {
 
     private func process3Candidate(rawMmol: Float, temperatureC: Float, index: Int) -> Float? {
         let quantized: Float
+        let indexMinusOne = max(index - 1, 0)
 
         if shouldUseEmpiricalLowRangeBootstrap(for: rawMmol) {
             quantized = empiricalLowRangeCandidate(rawMmol: rawMmol)
         } else {
-            let filteredRaw = snapshot.kalman.update(measurement: rawMmol, index: index)
+            let abnormalFlags = snapshot.abnormalJudgement.evaluate(
+                current: rawMmol,
+                temperatureC: temperatureC,
+                index: indexMinusOne
+            )
+            let correctedRaw = snapshot.currentCorrection.update(currentRaw: rawMmol, index: indexMinusOne)
+
+            if (abnormalFlags & 0x33) != 0 {
+                return nil
+            }
+
+            let filteredRaw = snapshot.kalman.update(measurement: correctedRaw, index: index)
             let compensatedMmol = temperatureCompensatedMmol(rawMmol: filteredRaw, temperatureC: temperatureC, index: index)
 
             let compensated = compensatedMmol + snapshot.calibration.baseOffsetMmol
