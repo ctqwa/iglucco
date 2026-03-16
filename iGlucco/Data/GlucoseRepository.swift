@@ -363,6 +363,69 @@ final class GlucoseRepository: ObservableObject {
         return updated
     }
 
+    @discardableResult
+    func replayAllSiBionicsDisplayHistory(
+        for serial: String,
+        startIndex: Int,
+        algorithmContext: SiBionicsAlgorithmContext,
+        seedDeltaMmol: Float? = nil,
+        fallbackTemperatureC: Float = 36.0
+    ) -> Int {
+        guard !serial.isEmpty else { return 0 }
+
+        let predicate = #Predicate<PersistedGlucoseReading> { reading in
+            reading.sensorSerial == serial
+        }
+        let descriptor = FetchDescriptor<PersistedGlucoseReading>(
+            predicate: predicate,
+            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
+        )
+
+        let readings = (try? modelContext.fetch(descriptor)) ?? []
+        guard !readings.isEmpty else { return 0 }
+
+        algorithmContext.reset()
+        algorithmContext.beginReplaySession()
+        if let seedDeltaMmol {
+            algorithmContext.seedReplayPollDeltaMmol(seedDeltaMmol)
+        }
+
+        var updated = 0
+        for (offset, reading) in readings.enumerated() {
+            guard reading.rawValue > 0 else { continue }
+
+            let rawMmol = reading.rawValue / GlucoseUnit.conversionFactor
+            let temperatureC = reading.rawI1 > 0 ? (reading.rawI1 / 10.0) : fallbackTemperatureC
+            let replayIndex = startIndex + offset
+            let displayMmol = algorithmContext.process(
+                rawMmol: rawMmol,
+                temperatureC: temperatureC,
+                index: replayIndex,
+                mode: .replay
+            )
+            let repairedValue = displayMmol * GlucoseUnit.conversionFactor
+
+            if abs(reading.value - repairedValue) >= 0.5 || abs(reading.sensorGlucose - repairedValue) >= 0.5 {
+                reading.value = repairedValue
+                reading.sensorGlucose = repairedValue
+                updated += 1
+            }
+        }
+
+        algorithmContext.completeReplaySession()
+        algorithmContext.persist()
+
+        if updated > 0 {
+            try? modelContext.save()
+            if currentSensorSerial == serial {
+                loadHistory()
+            }
+            dlog("[GlucoseRepository] replayed \(readings.count) SiBionics readings through algorithm for \(serial) starting at index \(startIndex) (updated=\(updated))")
+        }
+
+        return updated
+    }
+
     // MARK: - Sensor Management
 
     func loadSensors() {

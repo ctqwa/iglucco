@@ -97,24 +97,48 @@ struct iGluccoApp: App {
         repo.migrateSiBionicsAlgorithmContextV7IfNeeded()
 
         let defaults = UserDefaults.standard
+        var replayedSiBionicsSerials = Set<String>()
+
         if let serial = defaults.string(forKey: "sibionics_recalculate_all_history_serial"), !serial.isEmpty {
             defaults.removeObject(forKey: "sibionics_recalculate_all_history_serial")
-            let persistedDeltas = repo.getRecentDisplayDeltas(for: serial)
-            let recentMedianDelta = persistedDeltas.isEmpty ? nil : persistedDeltas.sorted()[persistedDeltas.count / 2]
-            let fallbackDelta = SiBionicsAlgorithmContext.latestStableHistoricalLivePollDelta(serial: serial)
-            let delta: Float?
-            if let recentMedianDelta, let fallbackDelta {
-                delta = abs(recentMedianDelta - fallbackDelta) > 1.0 ? fallbackDelta : recentMedianDelta
-            } else {
-                delta = recentMedianDelta ?? fallbackDelta
-            }
+            replayPersistedSiBionicsHistoryOnStartup(serial: serial, repository: repo)
+            replayedSiBionicsSerials.insert(serial)
+        }
 
-            if let delta, delta.isFinite {
-                let updated = repo.recalculateAllSiBionicsDisplayHistory(for: serial, deltaMmol: delta)
-                dlog("[iGluccoApp] Recalculated full SiBionics history for \(serial) using delta=\(String(format: "%.2f", delta)) mmol/L (updated=\(updated))")
-            } else {
-                dlog("[iGluccoApp] Skipped full SiBionics history recalculation for \(serial): no persisted live poll delta")
-            }
+        if let type = UserDefaults.standard.string(forKey: "last_sensor_type"),
+           type == SensorType.sibionics.rawValue,
+           let serial = UserDefaults.standard.string(forKey: "last_sensor_serial"),
+           !serial.isEmpty,
+           replayedSiBionicsSerials.contains(serial) == false {
+            replayPersistedSiBionicsHistoryOnStartup(serial: serial, repository: repo)
+        }
+    }
+
+    private func replayPersistedSiBionicsHistoryOnStartup(serial: String, repository repo: GlucoseRepository) {
+        let defaults = UserDefaults.standard
+        let shortCode: String
+        if let override = defaults.string(forKey: "sibionics_short_code_override_\(serial)") {
+            let normalized = override.uppercased().filter { $0.isLetter || $0.isNumber }
+            shortCode = normalized.count == 8 ? normalized : (SiBionicsSensitivityDecoder.deriveShortCode(fromBLEName: serial) ?? "GEPD802J")
+        } else {
+            shortCode = SiBionicsSensitivityDecoder.deriveShortCode(fromBLEName: serial) ?? "GEPD802J"
+        }
+
+        let sensitivity = SiBionicsSensitivityDecoder.sensitivity(for: shortCode)
+        let algorithmContext = SiBionicsAlgorithmContext(serial: serial)
+        algorithmContext.configure(shortCode: shortCode, sensitivity: sensitivity, useChineseEmpiricalLowRange: true)
+
+        let lastKnownIndex = defaults.integer(forKey: "sibionics_last_index_\(serial)")
+        let readingCount = repo.getReadingCount(for: serial)
+        let startIndex = max(lastKnownIndex - readingCount, 1)
+        let updated = repo.replayAllSiBionicsDisplayHistory(
+            for: serial,
+            startIndex: startIndex,
+            algorithmContext: algorithmContext
+        )
+
+        if updated > 0 {
+            dlog("[iGluccoApp] Replayed persisted SiBionics history for \(serial) using algorithm context (startIndex=\(startIndex), updated=\(updated))")
         }
     }
 
