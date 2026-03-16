@@ -1136,3 +1136,132 @@ final class SiBionicsDeviceDetectionTests: XCTestCase {
         XCTAssertFalse(SiBionicsSensorManager.isSiBionicsDevice(name: "Dexcom G7"))
     }
 }
+
+// MARK: - Algorithm Wrapper Tests
+
+final class SiBionicsAlgorithmWrapperTests: XCTestCase {
+
+    func testLiveModeUsesCandidateWithoutFiveMinuteGate() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-LIVE")
+        context.reset()
+        context.configure(shortCode: "GEPD802J", sensitivity: 1.27)
+
+        let value = context.process(rawMmol: 5.0, temperatureC: 36.0, index: 5, mode: .live)
+
+        XCTAssertNotEqual(value, 5.0, accuracy: 0.001, "Live mode should accept a fresh calibrated candidate on native cadence points")
+    }
+
+    func testReplayModeWaitsForFiveMinuteGateBeforeUpdatingPollInterval() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-REPLAY")
+        context.reset()
+        context.configure(shortCode: "GEPD802J", sensitivity: 1.27)
+        context.beginReplaySession()
+
+        let first = context.process(rawMmol: 5.0, temperatureC: 36.0, index: 1, mode: .replay)
+        let second = context.process(rawMmol: 5.0, temperatureC: 36.0, index: 2, mode: .replay)
+        let fifth = context.process(rawMmol: 5.0, temperatureC: 36.0, index: 5, mode: .replay)
+        let sixth = context.process(rawMmol: 5.0, temperatureC: 36.0, index: 6, mode: .replay)
+        context.completeReplaySession()
+
+        XCTAssertEqual(first, 5.0, accuracy: 0.001, "Replay should start with raw until a gated calibrated value appears")
+        XCTAssertEqual(second, 5.0, accuracy: 0.001, "Replay should keep using raw before index % 5 == 0")
+        XCTAssertNotEqual(fifth, 5.0, accuracy: 0.001, "Replay should accept calibrated output on the 5-minute cadence")
+        XCTAssertEqual(sixth, fifth, accuracy: 0.001, "Replay should carry replay pollinterval between gated samples")
+    }
+
+    func testChineseLowRangeBootstrapSeedsHigherCandidate() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-LOW")
+        context.reset()
+        context.configure(shortCode: "47PV45HH", sensitivity: 1.29, useChineseEmpiricalLowRange: true)
+
+        let value = context.process(rawMmol: 1.7, temperatureC: 35.1, index: 23_650, mode: .live)
+
+        XCTAssertGreaterThan(value, 3.5, "Chinese low-range bootstrap should not stay near raw 1.7 mmol/L")
+        XCTAssertLessThan(value, 4.3, "Bootstrap should stay within the observed real-QR low-range envelope")
+    }
+
+    func testChineseLowRangeBootstrapDoesNotOscillateBetweenCalls() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-STABLE")
+        context.reset()
+        context.configure(shortCode: "47PV45HH", sensitivity: 1.29, useChineseEmpiricalLowRange: true)
+
+        let seed = context.process(rawMmol: 0.9, temperatureC: 34.9, index: 23_730, mode: .live)
+        let first = context.process(rawMmol: 0.9, temperatureC: 34.9, index: 23_731, mode: .live)
+        let second = context.process(rawMmol: 0.9, temperatureC: 34.8, index: 23_732, mode: .live)
+        let third = context.process(rawMmol: 0.9, temperatureC: 34.9, index: 23_733, mode: .live)
+
+        XCTAssertGreaterThan(seed, 3.2)
+        XCTAssertEqual(first, second, accuracy: 0.001)
+        XCTAssertEqual(second, third, accuracy: 0.001)
+    }
+
+    func testChineseLowRangeBootstrapCarriesPollDeltaBetweenCadencePoints() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-CADENCE")
+        context.reset()
+        context.configure(shortCode: "47PV45HH", sensitivity: 1.29, useChineseEmpiricalLowRange: true)
+
+        let seeded = context.process(rawMmol: 0.6, temperatureC: 35.0, index: 23_730, mode: .live)
+        let carried = context.process(rawMmol: 0.6, temperatureC: 35.0, index: 23_731, mode: .live)
+
+        XCTAssertEqual(seeded, carried, accuracy: 0.001)
+    }
+
+    func testChineseVeryLowRangeBootstrapMatchesRealQrEnvelope() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-VERY-LOW")
+        context.reset()
+        context.configure(shortCode: "47PV45HH", sensitivity: 1.29, useChineseEmpiricalLowRange: true)
+
+        let value = context.process(rawMmol: 0.6, temperatureC: 35.0, index: 23_730, mode: .live)
+
+        XCTAssertGreaterThan(value, 3.0)
+        XCTAssertLessThan(value, 3.3)
+    }
+
+    func testDisplayUsingCurrentLiveDeltaCarriesRecentOffset() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-CARRY")
+        context.reset()
+        context.configure(shortCode: "47PV45HH", sensitivity: 1.29, useChineseEmpiricalLowRange: true)
+        context.seedLivePollDeltaMmol(2.6)
+
+        let value = context.displayUsingCurrentLiveDelta(rawMmol: 0.7)
+
+        XCTAssertGreaterThan(value, 3.2)
+        XCTAssertLessThan(value, 3.4)
+    }
+
+    func testDisplayUsingCurrentLiveDeltaAllowsNegativeOffsets() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-NEG")
+        context.reset()
+        context.configure(shortCode: "47PV45HH", sensitivity: 1.29, useChineseEmpiricalLowRange: true)
+        context.seedLivePollDeltaMmol(-1.1)
+
+        let value = context.displayUsingCurrentLiveDelta(rawMmol: 4.0)
+
+        XCTAssertLessThan(value, 4.0)
+        XCTAssertGreaterThan(value, 2.8)
+    }
+
+    func testSeededLiveDeltaWarmupPreventsImmediateDrop() {
+        let context = SiBionicsAlgorithmContext(serial: "TEST-CN-SEED-WARMUP")
+        context.reset()
+        context.configure(shortCode: "47PV45HH", sensitivity: 1.29, useChineseEmpiricalLowRange: true)
+        context.seedLivePollDeltaMmol(2.1)
+
+        let first = context.process(rawMmol: 5.1, temperatureC: 34.9, index: 24_385, mode: .live)
+        let second = context.process(rawMmol: 5.1, temperatureC: 34.9, index: 24_386, mode: .live)
+
+        XCTAssertGreaterThan(first, 7.0)
+        XCTAssertEqual(first, second, accuracy: 0.001)
+    }
+}
+
+final class SiBionicsShortCodeTests: XCTestCase {
+
+    func testDeriveShortCodeFromChineseBLENameUsesAndroidFallbackShape() {
+        XCTAssertEqual(SiBionicsSensitivityDecoder.deriveShortCode(fromBLEName: "LT250447PV"), "47PVLT25")
+    }
+
+    func testUnknownShortCodeFallsBackToDefaultSensitivity() {
+        XCTAssertEqual(SiBionicsSensitivityDecoder.sensitivity(for: "47PVLT25"), 1.27, accuracy: 0.001)
+    }
+}

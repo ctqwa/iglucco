@@ -143,7 +143,10 @@ final class GlucoseRepository: ObservableObject {
     }
 
     /// Batch store readings (for backfill or import)
-    func storeReadings(_ readings: [(timestamp: Date, value: Float, rawValue: Float, rate: Float?, sensorSerial: String, rawI1: Float, rawI2: Float, sensorGlucose: Float)]) {
+    func storeReadings(
+        _ readings: [(timestamp: Date, value: Float, rawValue: Float, rate: Float?, sensorSerial: String, rawI1: Float, rawI2: Float, sensorGlucose: Float)],
+        reloadHistory: Bool = true
+    ) {
         for r in readings {
             // Skip invalid readings (same guard as storeReading single path)
             guard r.value > 0 || r.rawValue > 0 else { continue }
@@ -161,7 +164,61 @@ final class GlucoseRepository: ObservableObject {
             modelContext.insert(persisted)
         }
         try? modelContext.save()
-        loadHistory()
+
+        if reloadHistory {
+            loadHistory()
+        } else {
+            appendToLoadedHistory(readings)
+        }
+    }
+
+    private func appendToLoadedHistory(
+        _ readings: [(timestamp: Date, value: Float, rawValue: Float, rate: Float?, sensorSerial: String, rawI1: Float, rawI2: Float, sensorGlucose: Float)]
+    ) {
+        guard let serial = readings.first?.sensorSerial,
+              !serial.isEmpty,
+              serial == currentSensorSerial else {
+            return
+        }
+
+        let sorted = readings.sorted(by: { $0.timestamp < $1.timestamp })
+        var lastTimestamp = glucoseHistory.last?.timestamp
+        var inserted = false
+        for reading in sorted {
+            if let lastTimestamp, reading.timestamp <= lastTimestamp {
+                continue
+            }
+
+            glucoseHistory.append(
+                GlucosePoint(
+                    value: unit.convert(reading.value),
+                    rawValue: unit.convert(reading.rawValue),
+                    timestamp: reading.timestamp,
+                    rate: reading.rate.map { unit == .mmolL ? $0 / GlucoseUnit.conversionFactor : $0 },
+                    sensorSerial: reading.sensorSerial,
+                    rawI1: reading.rawI1,
+                    rawI2: reading.rawI2,
+                    sensorGlucose: unit.convert(reading.sensorGlucose)
+                )
+            )
+            inserted = true
+            lastTimestamp = reading.timestamp
+        }
+
+        if inserted == false && glucoseHistory.isEmpty {
+            glucoseHistory = sorted.map {
+                GlucosePoint(
+                    value: unit.convert($0.value),
+                    rawValue: unit.convert($0.rawValue),
+                    timestamp: $0.timestamp,
+                    rate: $0.rate.map { unit == .mmolL ? $0 / GlucoseUnit.conversionFactor : $0 },
+                    sensorSerial: $0.sensorSerial,
+                    rawI1: $0.rawI1,
+                    rawI2: $0.rawI2,
+                    sensorGlucose: unit.convert($0.sensorGlucose)
+                )
+            }
+        }
     }
 
     // MARK: - Load History
@@ -237,6 +294,73 @@ final class GlucoseRepository: ObservableObject {
         }
         let descriptor = FetchDescriptor<PersistedGlucoseReading>(predicate: predicate)
         return (try? modelContext.fetchCount(descriptor)) ?? 0
+    }
+
+    /// Recent persisted display-minus-raw deltas in mmol/L, newest first.
+    /// Used to seed the SiBionics live pollinterval after reconnect/reset without
+    /// forcing a full history refetch.
+    func getRecentDisplayDeltas(for serial: String, limit: Int = 24) -> [Float] {
+        guard !serial.isEmpty else { return [] }
+
+        let predicate = #Predicate<PersistedGlucoseReading> { reading in
+            reading.sensorSerial == serial
+        }
+        var descriptor = FetchDescriptor<PersistedGlucoseReading>(
+            predicate: predicate,
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        descriptor.fetchLimit = limit
+
+        let readings = (try? modelContext.fetch(descriptor)) ?? []
+        return readings.compactMap { reading in
+            guard reading.value > 0, reading.rawValue > 0 else { return nil }
+            let delta = (reading.value - reading.rawValue) / GlucoseUnit.conversionFactor
+            guard delta.isFinite, abs(delta) > 0.1, abs(delta) < 10 else { return nil }
+            return delta
+        }
+    }
+
+    @discardableResult
+    func recalculateAllSiBionicsDisplayHistory(for serial: String, deltaMmol: Float) -> Int {
+        guard !serial.isEmpty, deltaMmol.isFinite else { return 0 }
+
+        let deltaMgdl = deltaMmol * GlucoseUnit.conversionFactor
+        let predicate = #Predicate<PersistedGlucoseReading> { reading in
+            reading.sensorSerial == serial
+        }
+        let descriptor = FetchDescriptor<PersistedGlucoseReading>(
+            predicate: predicate,
+            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
+        )
+
+        let readings = (try? modelContext.fetch(descriptor)) ?? []
+        guard !readings.isEmpty else { return 0 }
+
+        var updated = 0
+        for reading in readings {
+            let repairedValue: Float
+            if reading.rawValue > 0 {
+                repairedValue = round(reading.rawValue + deltaMgdl)
+            } else {
+                repairedValue = reading.value
+            }
+
+            if abs(reading.value - repairedValue) >= 0.5 || abs(reading.sensorGlucose - repairedValue) >= 0.5 {
+                reading.value = repairedValue
+                reading.sensorGlucose = repairedValue
+                updated += 1
+            }
+        }
+
+        if updated > 0 {
+            try? modelContext.save()
+            if currentSensorSerial == serial {
+                loadHistory()
+            }
+            dlog("[GlucoseRepository] recalculated \(updated) SiBionics readings for \(serial) using delta=\(String(format: "%.2f", deltaMmol)) mmol/L")
+        }
+
+        return updated
     }
 
     // MARK: - Sensor Management
@@ -891,6 +1015,378 @@ final class GlucoseRepository: ObservableObject {
             currentReading = nil
 
             print("[iGlucco] SiBionics migration v1: deleted \(deletedCount) readings with raw-only display values. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v2 (SiBionics): purge mixed raw-only + display rows.
+    /// Some installs already marked v1 complete before the corrected display lane landed,
+    /// leaving a mixed dataset where newer rows use display/raw split but older rows still
+    /// have `value == rawValue`. That produces the visible sawtooth dips in the chart and
+    /// prevents historical backfill from rendering consistently.
+    func migrateSiBionicsDisplayValueFormatV2IfNeeded() {
+        let migrationKey = "sibionics_history_format_v2_force_refetch"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let suspectReadings = readings.filter {
+            sibionicsSerials.contains($0.sensorSerial) && abs($0.value - $0.rawValue) < 0.01 && $0.rawValue > 0
+        }
+
+        guard !suspectReadings.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v2: deleted \(deletedCount) mixed raw/display readings after finding \(suspectReadings.count) raw-only rows. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v3 (SiBionics): reset readings after introducing the stateful
+    /// algorithm context and buffered replay path.
+    /// Earlier builds persisted under-calibrated display values; re-fetch everything
+    /// so historical and live output are rebuilt from the new context version.
+    func migrateSiBionicsAlgorithmContextV2IfNeeded() {
+        let migrationKey = "sibionics_history_format_v3_algorithm_context_v2"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") || key.hasPrefix("sibionics_algorithm_context_v2_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v3: deleted \(deletedCount) readings after algorithm-context update. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v4 (SiBionics): reset readings after the batch-sensitivity and
+    /// unit-corrected algorithm update.
+    func migrateSiBionicsAlgorithmContextV3IfNeeded() {
+        let migrationKey = "sibionics_history_format_v4_algorithm_context_v3"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") || key.hasPrefix("sibionics_algorithm_context_v2_") || key.hasPrefix("sibionics_algorithm_context_v3_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v4: deleted \(deletedCount) readings after batch-sensitivity algorithm update. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v5 (SiBionics): reset readings after switching to the unified
+    /// formula-driven context path (`raw + correction`, then deconvolution/intercept).
+    func migrateSiBionicsAlgorithmContextV4IfNeeded() {
+        let migrationKey = "sibionics_history_format_v5_algorithm_context_v4"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") || key.hasPrefix("sibionics_algorithm_context_v3_") || key.hasPrefix("sibionics_algorithm_context_v4_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v5: deleted \(deletedCount) readings after formula-path update. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v6 (SiBionics): purge the bad formula-path experiment that produced
+    /// impossible display values on early history and restore the conservative context path.
+    func migrateSiBionicsAlgorithmContextV5IfNeeded() {
+        let migrationKey = "sibionics_history_format_v6_algorithm_context_v5"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") || key.hasPrefix("sibionics_algorithm_context_v4_") || key.hasPrefix("sibionics_algorithm_context_v5_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v6: deleted \(deletedCount) readings after rolling back the formula experiment. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v7 (SiBionics): reset readings after switching to exact native
+    /// temperature-compensation constants and 29-tap deconvolution coefficients.
+    func migrateSiBionicsAlgorithmContextV6IfNeeded() {
+        let migrationKey = "sibionics_history_format_v7_algorithm_context_v6"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") || key.hasPrefix("sibionics_algorithm_context_v5_") || key.hasPrefix("sibionics_algorithm_context_v6_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v7: deleted \(deletedCount) readings after exact temp/deconvolution update. History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
+
+    /// Migration v8 (SiBionics): purge rows and cached state after the live/replay
+    /// wrapper split and context reset. Earlier v7 state can pin Chinese sensors to
+    /// obviously bad low outputs (~20 mg/dL) after reconnect.
+    func migrateSiBionicsAlgorithmContextV7IfNeeded() {
+        let migrationKey = "sibionics_history_format_v8_algorithm_context_v7"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") || key.hasPrefix("sibionics_algorithm_context_v7_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v8: deleted \(deletedCount) readings after wrapper/context reset. History will re-fetch on next connection.")
         }
 
         defaults.set(true, forKey: migrationKey)

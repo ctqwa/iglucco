@@ -88,6 +88,34 @@ struct iGluccoApp: App {
         repo.migrateHistoryFormatV7IfNeeded()
         repo.migrateHistoryFormatV8IfNeeded()
         repo.migrateSiBionicsDisplayValueFormatIfNeeded()
+        repo.migrateSiBionicsDisplayValueFormatV2IfNeeded()
+        repo.migrateSiBionicsAlgorithmContextV2IfNeeded()
+        repo.migrateSiBionicsAlgorithmContextV3IfNeeded()
+        repo.migrateSiBionicsAlgorithmContextV4IfNeeded()
+        repo.migrateSiBionicsAlgorithmContextV5IfNeeded()
+        repo.migrateSiBionicsAlgorithmContextV6IfNeeded()
+        repo.migrateSiBionicsAlgorithmContextV7IfNeeded()
+
+        let defaults = UserDefaults.standard
+        if let serial = defaults.string(forKey: "sibionics_recalculate_all_history_serial"), !serial.isEmpty {
+            defaults.removeObject(forKey: "sibionics_recalculate_all_history_serial")
+            let persistedDeltas = repo.getRecentDisplayDeltas(for: serial)
+            let recentMedianDelta = persistedDeltas.isEmpty ? nil : persistedDeltas.sorted()[persistedDeltas.count / 2]
+            let fallbackDelta = SiBionicsAlgorithmContext.latestStableHistoricalLivePollDelta(serial: serial)
+            let delta: Float?
+            if let recentMedianDelta, let fallbackDelta {
+                delta = abs(recentMedianDelta - fallbackDelta) > 1.0 ? fallbackDelta : recentMedianDelta
+            } else {
+                delta = recentMedianDelta ?? fallbackDelta
+            }
+
+            if let delta, delta.isFinite {
+                let updated = repo.recalculateAllSiBionicsDisplayHistory(for: serial, deltaMmol: delta)
+                dlog("[iGluccoApp] Recalculated full SiBionics history for \(serial) using delta=\(String(format: "%.2f", delta)) mmol/L (updated=\(updated))")
+            } else {
+                dlog("[iGluccoApp] Skipped full SiBionics history recalculation for \(serial): no persisted live poll delta")
+            }
+        }
     }
 
     // MARK: - Body
@@ -210,8 +238,10 @@ struct iGluccoApp: App {
                 let batch = readings.map { r in
                     (timestamp: r.timestamp, value: r.value, rawValue: r.rawValue, rate: nil as Float?, sensorSerial: r.sensorSerial, rawI1: r.rawI1, rawI2: r.rawI2, sensorGlucose: r.sensorGlucose)
                 }
-                repo.storeReadings(batch)
-                dlog("[iGluccoApp] Stored \(batch.count) history readings from sensor")
+                repo.storeReadings(batch, reloadHistory: false)
+                if batch.count >= 500 {
+                    dlog("[iGluccoApp] Stored \(batch.count) history readings from sensor")
+                }
             }
         }
 
@@ -224,6 +254,10 @@ struct iGluccoApp: App {
         // Wire reading count lookup so AiDexSensorManager can detect stale incremental offsets
         bleManager.lookupPersistedReadingCount = { (serial: String) -> Int in
             return repo.getReadingCount(for: serial)
+        }
+
+        bleManager.lookupPersistedRecentDeltas = { (serial: String) -> [Float] in
+            return repo.getRecentDisplayDeltas(for: serial)
         }
 
         // Wire sensor deactivation so forgetSensor() marks the sensor as expired in SwiftData

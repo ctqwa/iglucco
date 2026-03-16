@@ -23,6 +23,7 @@
 		67EA7EF91A78A486D774EF7E /* NightscoutService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 632B637431BCD85B6BACA793 /* NightscoutService.swift */; };
 		69D82E542D68C6FAD2F8B9D0 /* BLEManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF160BB8B434BFEA03BB70BB /* BLEManager.swift */; };
 		6A94EC54C2119D1AA5B3615E /* GlucoseChartView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */; };
+		6D44F98DACDC68EE3293049C /* SiBionicsAlgorithmContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A28D59B4485E437CAE440F2 /* SiBionicsAlgorithmContext.swift */; };
 		71454E08DE3B303846C26F1E /* GlucoseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 023A1FD2F40FEBB5B885421F /* GlucoseStore.swift */; };
 		7A2A6D5201FF17D27FDCC0F5 /* GlucoseRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 570AECD4B71E9F9B6A8B62EA /* GlucoseRepository.swift */; };
 		7CBC67273C2ECD07DF9BDEB1 /* AiDexProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BE345DA65F39084DAAEC67C /* AiDexProtocol.swift */; };
@@ -57,6 +58,7 @@
 		DA9748D7023924D6AA21846E /* SensorViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE370F853216C18DEC300CCC /* SensorViewModel.swift */; };
 		DB7D907F9CDC408506820DED /* AiDexProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BE345DA65F39084DAAEC67C /* AiDexProtocol.swift */; };
 		E47B64935069E0849E8086A2 /* AlertManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2686469AF7500B2468D46A0D /* AlertManager.swift */; };
+		E7EF13B2D8B0D71CB38DCE33 /* SiBionicsAlgorithmContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A28D59B4485E437CAE440F2 /* SiBionicsAlgorithmContext.swift */; };
 		E945AD10CA944ECE10206D0D /* NFCManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F400290B31CBC5A8E7B440FF /* NFCManager.swift */; };
 		EF37681182D4E138B5EC17B0 /* StatsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */; };
 		F0716611684AE60ED1897834 /* SiBionicsProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2BC698C54E3D0782BE2B2B5 /* SiBionicsProtocol.swift */; };
@@ -85,6 +87,7 @@
 		745BC4A2CA0DAB36FA1C97DA /* StatsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatsViewModel.swift; sourceTree = "<group>"; };
 		76566A546FFBEA7F69B6A9A9 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		80DDFF6FCF9008E2CCCE04A6 /* AlertModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertModels.swift; sourceTree = "<group>"; };
+		8A28D59B4485E437CAE440F2 /* SiBionicsAlgorithmContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiBionicsAlgorithmContext.swift; sourceTree = "<group>"; };
 		A2BC698C54E3D0782BE2B2B5 /* SiBionicsProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiBionicsProtocol.swift; sourceTree = "<group>"; };
 		AE370F853216C18DEC300CCC /* SensorViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SensorViewModel.swift; sourceTree = "<group>"; };
 		BDEB4E6686645023C3B04582 /* GlucoseChartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseChartView.swift; sourceTree = "<group>"; };
@@ -133,6 +136,7 @@
 		31D753A00F93F7836FD01442 /* SiBionics */ = {
 			isa = PBXGroup;
 			children = (
+				8A28D59B4485E437CAE440F2 /* SiBionicsAlgorithmContext.swift */,
 				A2BC698C54E3D0782BE2B2B5 /* SiBionicsProtocol.swift */,
 				BF2B3FCC6D4937A30F65A04B /* SiBionicsSensorManager.swift */,
 			);
@@ -421,6 +425,7 @@
 				A626AF8BA79A7AAF3E948925 /* SensorsView.swift in Sources */,
 				D82B600C8A7ADE3931BE04A2 /* SettingsView.swift in Sources */,
 				6238638F1D7CC38144389FBD /* SettingsViewModel.swift in Sources */,
+				E7EF13B2D8B0D71CB38DCE33 /* SiBionicsAlgorithmContext.swift in Sources */,
 				F0716611684AE60ED1897834 /* SiBionicsProtocol.swift in Sources */,
 				80781D0BC46BC10D7C476F54 /* SiBionicsSensorManager.swift in Sources */,
 				92CFEFF5AE55A726A7484262 /* StatsView.swift in Sources */,
@@ -455,6 +460,7 @@
 				3B06D0C1A1E6C2FC04AFA502 /* SensorsView.swift in Sources */,
 				9A52B98C79D02CC6542330F7 /* SettingsView.swift in Sources */,
 				0B575F32B500CD98DCF19810 /* SettingsViewModel.swift in Sources */,
+				6D44F98DACDC68EE3293049C /* SiBionicsAlgorithmContext.swift in Sources */,
 				BC21219A6E6CB37A76351350 /* SiBionicsProtocol.swift in Sources */,
 				B5C475EEC0B0F9D943BE8F8E /* SiBionicsSensorManager.swift in Sources */,
 				D19A7DC2FF2652340C0283D4 /* StatsView.swift in Sources */,

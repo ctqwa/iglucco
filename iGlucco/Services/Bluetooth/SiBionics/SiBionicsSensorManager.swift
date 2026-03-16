@@ -118,6 +118,12 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     /// Called to look up a previously persisted sensor's info (for start date preservation).
     var lookupPersistedSensor: ((String) -> SensorInfo?)?
 
+    /// Called to look up how many readings are already persisted for this sensor.
+    var lookupPersistedReadingCount: ((String) -> Int)?
+
+    /// Called to look up recent persisted display-minus-raw deltas for this sensor.
+    var lookupPersistedRecentDeltas: ((String) -> [Float])?
+
     // MARK: - Private Properties
 
     private var peripheral: CBPeripheral?
@@ -144,12 +150,25 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
     /// Sensor MAC address (6 bytes, from CoreBluetooth identifier or advertisement)
     private var sensorMAC: [UInt8]?
+    private var advertisedLocalName: String?
+
+    /// Stateful SiBionics display algorithm wrapper.
+    private var algorithmContext: SiBionicsAlgorithmContext?
 
     /// Last known reading index — used for history backfill on reconnect
     private var lastKnownIndex: UInt16 = 0
 
     /// Sensor start time (computed from first reading: eventTime - index * 60)
     private var sensorStartTime: Date?
+    private var lastLiveIndexSeen: UInt16?
+
+    /// Buffered history rows waiting to be flushed to the repository callback.
+    private var pendingHistoryEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
+    private var historyFlushTimer: Timer?
+    private var historyReplayInProgress = false
+    private static let historyFlushInterval: TimeInterval = 15.0
+    private static let historyFlushBatchSize = 1000
+    private static let historyReplayFlushBatchSize = 20_000
 
     /// Timeout timer for handshake phases / Chinese probe
     private var handshakeTimeout: Timer?
@@ -178,12 +197,6 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     private static let v120Subtype1WearSeconds: TimeInterval = 1_966_080
     private static let v120OtherWearSeconds: TimeInterval = 1_972_800
 
-    /// Interim display-lane approximation until the full SiBionics algorithm is ported.
-    /// Juggluco's native fallback uses an additive offset (`display = raw + pollinterval`).
-    /// Real-world sessions show the raw lane tracking about 2.7-2.8 mmol/L below the
-    /// displayed lane, so keep a per-sensor additive delta for now.
-    private static let defaultDisplayOffsetMmol: Float = 2.75
-
     // MARK: - Key Group Rotation (V120 only)
 
     /// The 3 distinct key groups to try, in order.
@@ -203,13 +216,15 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
     /// Called by BLEManager when a SiBionics peripheral connects.
     /// Takes over as CBPeripheralDelegate and starts the protocol.
-    func attach(peripheral: CBPeripheral, serial: String, centralManager: CBCentralManager) {
+    func attach(peripheral: CBPeripheral, serial: String, centralManager: CBCentralManager, advertisedLocalName: String? = nil) {
         detach()  // Clean up any previous state
 
         self.peripheral = peripheral
         self.sensorSerial = serial
         self.centralManager = centralManager
+        self.advertisedLocalName = advertisedLocalName
         self.authAccepted = false
+        self.algorithmContext = SiBionicsAlgorithmContext(serial: serial)
 
         dlog("[SiBionics] attach: \(peripheral.name ?? "nil") serial=\(serial)")
         resolveSensorMAC()
@@ -246,14 +261,31 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             dlog("[SiBionics] WARNING: failed to derive session key for \(variant.appId) — V120 will fail")
         }
 
+        configureAlgorithmContext()
+
         // Restore last known index from UserDefaults
         let savedIndex = UserDefaults.standard.integer(forKey: "sibionics_last_index_\(serial)")
         if savedIndex > 0 {
-            lastKnownIndex = UInt16(min(savedIndex, Int(UInt16.max)))
-            dlog("[SiBionics] restored lastKnownIndex=\(lastKnownIndex) for \(serial)")
+            let persistedCount = lookupPersistedReadingCount?(serial) ?? 0
+            let expectedEntries = max(savedIndex - 1, 0)
+            let isStale = expectedEntries > 100 && persistedCount < expectedEntries / 4
+
+            if isStale {
+                lastKnownIndex = 0
+                UserDefaults.standard.removeObject(forKey: "sibionics_last_index_\(serial)")
+                algorithmContext?.reset()
+                dlog("[SiBionics] STALE lastKnownIndex detected: stored=\(savedIndex), expected≈\(expectedEntries) entries but DB has \(persistedCount). Forcing full history refetch")
+            } else {
+                lastKnownIndex = UInt16(min(savedIndex, Int(UInt16.max)))
+                dlog("[SiBionics] restored lastKnownIndex=\(lastKnownIndex) for \(serial) (DB has \(persistedCount) readings)")
+            }
         } else {
             lastKnownIndex = 0
+            algorithmContext?.reset()
         }
+
+        seedAlgorithmFromPersistedDeltasIfNeeded(for: serial)
+        consumePendingAlgorithmResetIfNeeded(for: serial)
 
         // Take over as peripheral delegate
         peripheral.delegate = self
@@ -272,6 +304,10 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         streamingTimeout = nil
         chinesePollingTimer?.invalidate()
         chinesePollingTimer = nil
+        historyFlushTimer?.invalidate()
+        historyFlushTimer = nil
+        flushPendingHistoryEntries(reason: "detach")
+        algorithmContext?.persist()
 
         if let peripheral = peripheral {
             // Unsubscribe from notifications
@@ -286,6 +322,10 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         notifyCharacteristic = nil
         writeCharacteristic = nil
         sensorMAC = nil
+        advertisedLocalName = nil
+        algorithmContext = nil
+        lastLiveIndexSeen = nil
+        historyReplayInProgress = false
         authAccepted = false
         phase = .disconnected
 
@@ -461,6 +501,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
             dlog("[SiBionics] Chinese probe timeout (5s) — no response, switching to V120")
             self.protocolMode = .v120
+            self.configureAlgorithmContext()
             self.sendAuthPacket()
         }
     }
@@ -501,6 +542,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             dlog("[SiBionics] V120 auth marker detected during Chinese probe — switching to V120")
             cancelHandshakeTimeout()
             protocolMode = .v120
+            configureAlgorithmContext()
             // Persist for faster reconnection
             UserDefaults.standard.set(SiBionicsProtocolMode.v120.rawValue, forKey: "sibionics_protocol_\(sensorSerial)")
             sendAuthPacket()
@@ -523,6 +565,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             if protocolMode == .unknown {
                 dlog("[SiBionics] Chinese echo received during probe — switching to Chinese wait mode")
                 protocolMode = .chinese
+                configureAlgorithmContext()
             }
             cancelHandshakeTimeout()
             startChineseDataTimeout()
@@ -534,6 +577,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         if bytes.count >= 3 && bytes[2] == 0x09 && (protocolMode == .unknown || phase == .probingChinese) {
             dlog("[SiBionics] Chinese protocol CONFIRMED")
             protocolMode = .chinese
+            configureAlgorithmContext()
             cancelHandshakeTimeout()
             UserDefaults.standard.set(SiBionicsProtocolMode.chinese.rawValue, forKey: "sibionics_protocol_\(sensorSerial)")
         }
@@ -553,13 +597,16 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                 startChinesePollingTimer()
                 return
             }
-            dlog("[SiBionics-CN] received \(entries.count) glucose entries")
+            if entries.count == 1 || ((entries.first?.index ?? 0) % 100 == 1) {
+                dlog("[SiBionics-CN] received \(entries.count) glucose entries")
+            }
             processChineseGlucoseData(entries)
 
         case .v120AuthRequired:
             // Shouldn't happen here (we already checked above), but handle it
             dlog("[SiBionics-CN] unexpected V120 auth required in Chinese handler — switching to V120")
             protocolMode = .v120
+            configureAlgorithmContext()
             UserDefaults.standard.set(SiBionicsProtocolMode.v120.rawValue, forKey: "sibionics_protocol_\(sensorSerial)")
             sendAuthPacket()
 
@@ -589,7 +636,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         let now = Date()
 
         // Compute sensor start time from first entry if not yet known
-        if sensorStartTime == nil, let first = entries.first {
+        if sensorStartTime == nil, let first = entries.first, lastKnownIndex < 10 || first.index < 10 {
             let eventTime = first.eventTime(now: now)
             let startTime = Date(timeIntervalSince1970: eventTime.timeIntervalSince1970 - Double(first.index) * 60.0)
             sensorStartTime = startTime
@@ -597,13 +644,48 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             emitSensorInfo()
         }
 
+        if let first = entries.first, first.index <= 1 {
+            algorithmContext?.reset()
+            configureAlgorithmContext()
+        }
+
+        let replayBatch = entries.contains(where: { !$0.isLive })
+            && (historyReplayInProgress || entries.count > 1 || ((entries.last?.index ?? 0) + 1) < lastKnownIndex)
+        if replayBatch && !historyReplayInProgress {
+            algorithmContext?.beginReplaySession()
+            historyReplayInProgress = true
+        }
+
         // Separate live vs history entries
         var historyEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
+        var sawLiveEntry = false
 
         for entry in entries {
+            if !entry.isLive, !historyReplayInProgress, entry.index == lastLiveIndexSeen {
+                continue
+            }
+
             let rawValueMmolL = Float(entry.rawGlucose) / 10.0
             let rawValueMgdL = rawValueMmolL * 18.0182
-            let glucoseMgdL = approximateDisplayMgdL(fromRawMmol: rawValueMmolL)
+            let displayMmol: Float
+            if entry.isLive {
+                displayMmol = algorithmContext?.process(
+                    rawMmol: rawValueMmolL,
+                    temperatureC: entry.temperatureC,
+                    index: Int(entry.index),
+                    mode: .live
+                ) ?? rawValueMmolL
+            } else if historyReplayInProgress {
+                displayMmol = algorithmContext?.process(
+                    rawMmol: rawValueMmolL,
+                    temperatureC: entry.temperatureC,
+                    index: Int(entry.index),
+                    mode: .replay
+                ) ?? rawValueMmolL
+            } else {
+                displayMmol = algorithmContext?.displayUsingCurrentLiveDelta(rawMmol: rawValueMmolL) ?? rawValueMmolL
+            }
+            let glucoseMgdL = displayMmol * 18.0182
             let eventTime = entry.eventTime(now: now)
 
             // Do not filter valid-but-low readings here; dying sensors can legitimately
@@ -623,10 +705,12 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             }
 
             if entry.isLive {
+                sawLiveEntry = true
                 // Live/most recent entry
                 lastGlucoseMgdL = glucoseMgdL
                 // Chinese protocol doesn't provide trend in the same way
                 lastTrend = .notDetermined
+                lastLiveIndexSeen = entry.index
 
                 dlog("[SiBionics-CN] LIVE display=\(String(format: "%.1f", glucoseMgdL)) mg/dL raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
 
@@ -639,6 +723,9 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                     sensorSerial
                 )
             } else {
+                if entry.index == lastLiveIndexSeen {
+                    continue
+                }
                 // History entry
                 historyEntries.append((
                     timestamp: eventTime,
@@ -652,10 +739,27 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             }
         }
 
+        algorithmContext?.persist()
+
         // Deliver history entries
         if !historyEntries.isEmpty {
-            dlog("[SiBionics-CN] delivering \(historyEntries.count) history entries (idx \(entries.first?.index ?? 0)...\(entries.last?.index ?? 0))")
-            onHistoryReadings?(historyEntries)
+            let firstIndex = entries.first?.index ?? 0
+            let lastIndex = entries.last?.index ?? 0
+            enqueueHistoryEntries(
+                historyEntries,
+                label: "SiBionics-CN",
+                firstIndex: firstIndex,
+                lastIndex: lastIndex,
+                deferFlush: !sawLiveEntry
+            )
+        }
+
+        if sawLiveEntry {
+            if historyReplayInProgress {
+                flushPendingHistoryEntries(reason: "caught up to live")
+                algorithmContext?.completeReplaySession()
+            }
+            historyReplayInProgress = false
         }
 
         // Schedule next Chinese poll (Chinese protocol requires periodic polling)
@@ -675,7 +779,9 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
 
         case .glucoseData(let entries):
             if !entries.isEmpty {
-                dlog("[SiBionics-V120] received \(entries.count) glucose entries, latest: \(String(format: "%.1f", entries.last?.glucoseMgdL ?? 0)) mg/dL, index: \(entries.last?.index ?? 0)")
+                if entries.count == 1 || ((entries.last?.index ?? 0) % 100 == 0) {
+                    dlog("[SiBionics-V120] received \(entries.count) glucose entries, latest index: \(entries.last?.index ?? 0)")
+                }
             } else {
                 dlog("[SiBionics-V120] keepalive/status packet (0 entries)")
             }
@@ -782,20 +888,55 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         }
 
         // Compute sensor start time from first entry if not yet known
-        if sensorStartTime == nil, let first = entries.first {
+        if sensorStartTime == nil, let first = entries.first, lastKnownIndex < 10 || first.index < 10 {
             let startTime = Date(timeIntervalSince1970: first.eventTime.timeIntervalSince1970 - Double(first.index) * 60.0)
             sensorStartTime = startTime
             dlog("[SiBionics-V120] sensor start time: \(startTime) (from index \(first.index))")
             emitSensorInfo()
         }
 
+        if let first = entries.first, first.index <= 1 {
+            algorithmContext?.reset()
+            configureAlgorithmContext()
+        }
+
+        let replayBatch = entries.contains(where: { $0.reindex > 0 })
+            && (historyReplayInProgress || entries.count > 1 || ((entries.last?.index ?? 0) + 1) < lastKnownIndex)
+        if replayBatch && !historyReplayInProgress {
+            algorithmContext?.beginReplaySession()
+            historyReplayInProgress = true
+        }
+
         // Separate history entries (reindex > 0) from live entries (reindex == 0)
         var historyEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
+        var sawLiveEntry = false
 
         for entry in entries {
+            if entry.reindex > 0, !historyReplayInProgress, entry.index == lastLiveIndexSeen {
+                continue
+            }
+
             let rawValueMmolL = Float(entry.rawGlucose) / 10.0
             let rawValueMgdL = rawValueMmolL * 18.0182
-            let glucoseMgdL = approximateDisplayMgdL(fromRawMmol: rawValueMmolL)
+            let displayMmol: Float
+            if entry.reindex == 0 {
+                displayMmol = algorithmContext?.process(
+                    rawMmol: rawValueMmolL,
+                    temperatureC: entry.temperatureC,
+                    index: Int(entry.index),
+                    mode: .live
+                ) ?? rawValueMmolL
+            } else if historyReplayInProgress {
+                displayMmol = algorithmContext?.process(
+                    rawMmol: rawValueMmolL,
+                    temperatureC: entry.temperatureC,
+                    index: Int(entry.index),
+                    mode: .replay
+                ) ?? rawValueMmolL
+            } else {
+                displayMmol = algorithmContext?.displayUsingCurrentLiveDelta(rawMmol: rawValueMmolL) ?? rawValueMmolL
+            }
+            let glucoseMgdL = displayMmol * 18.0182
 
             // Do not filter valid-but-low readings here; dying sensors can legitimately
             // drift far below physiologic range. Only drop zero/negative values and
@@ -814,9 +955,11 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             }
 
             if entry.reindex == 0 {
+                sawLiveEntry = true
                 // Live/most recent entry — deliver via callback
                 lastGlucoseMgdL = glucoseMgdL
                 lastTrend = entry.trend
+                lastLiveIndexSeen = entry.index
 
                 dlog("[SiBionics-V120] LIVE display=\(String(format: "%.1f", glucoseMgdL)) mg/dL raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL trend=\(entry.trend) temp=\(String(format: "%.1f", entry.temperatureC))C idx=\(entry.index)")
 
@@ -831,6 +974,9 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
                     sensorSerial
                 )
             } else {
+                if entry.index == lastLiveIndexSeen {
+                    continue
+                }
                 // History entry — batch for storage
                 historyEntries.append((
                     timestamp: entry.eventTime,
@@ -844,10 +990,27 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             }
         }
 
+        algorithmContext?.persist()
+
         // Deliver history entries if any
         if !historyEntries.isEmpty {
-            dlog("[SiBionics-V120] delivering \(historyEntries.count) history entries (idx \(entries.first?.index ?? 0)...\(entries.last?.index ?? 0))")
-            onHistoryReadings?(historyEntries)
+            let firstIndex = entries.first?.index ?? 0
+            let lastIndex = entries.last?.index ?? 0
+            enqueueHistoryEntries(
+                historyEntries,
+                label: "SiBionics-V120",
+                firstIndex: firstIndex,
+                lastIndex: lastIndex,
+                deferFlush: !sawLiveEntry
+            )
+        }
+
+        if sawLiveEntry {
+            if historyReplayInProgress {
+                flushPendingHistoryEntries(reason: "caught up to live")
+                algorithmContext?.completeReplaySession()
+            }
+            historyReplayInProgress = false
         }
     }
 
@@ -886,6 +1049,39 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         ))
     }
 
+    private func configureAlgorithmContext() {
+        guard let algorithmContext else { return }
+        let shortCode = deriveShortCodeForAlgorithm()
+        let sensitivity = SiBionicsSensitivityDecoder.sensitivity(for: shortCode)
+        algorithmContext.configure(
+            shortCode: shortCode,
+            sensitivity: sensitivity,
+            useChineseEmpiricalLowRange: protocolMode == .chinese
+        )
+        let source = SiBionicsSensitivityDecoder.tryDecode(shortCode: shortCode) != nil ? "decoded" : "fallback"
+        dlog("[SiBionics] algorithm context configured: shortCode=\(shortCode) sensitivity=\(String(format: "%.2f", sensitivity)) source=\(source)")
+    }
+
+    private func deriveShortCodeForAlgorithm() -> String {
+        let fallback = SiBionicsSensitivityDecoder.fallbackCode(for: variant, protocolMode: protocolMode)
+
+        if let override = UserDefaults.standard.string(forKey: "sibionics_short_code_override_\(sensorSerial)") {
+            let normalizedOverride = override.uppercased().filter { $0.isLetter || $0.isNumber }
+            if normalizedOverride.count == 8 {
+                return normalizedOverride
+            }
+        }
+
+        for candidate in [advertisedLocalName, peripheral?.name, sensorSerial].compactMap({ $0 }) {
+            if let derived = SiBionicsSensitivityDecoder.deriveShortCode(fromBLEName: candidate),
+               SiBionicsSensitivityDecoder.tryDecode(shortCode: derived) != nil {
+                return derived
+            }
+        }
+
+        return fallback
+    }
+
     private func calculateExpectedEndDate(from startDate: Date) -> Date {
         startDate.addingTimeInterval(expectedWearDurationSeconds())
     }
@@ -906,11 +1102,49 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         }
     }
 
-    private func approximateDisplayMgdL(fromRawMmol rawMmol: Float) -> Float {
-        let offset = (UserDefaults.standard.object(forKey: "sibionics_display_offset_mmol_\(sensorSerial)") as? NSNumber)?.floatValue
-            ?? Self.defaultDisplayOffsetMmol
-        let displayMmol = max(rawMmol + offset, rawMmol)
-        return displayMmol * 18.0182
+    private func enqueueHistoryEntries(
+        _ entries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)],
+        label: String,
+        firstIndex: UInt16,
+        lastIndex: UInt16,
+        deferFlush: Bool
+    ) {
+        guard !entries.isEmpty else { return }
+
+        pendingHistoryEntries.append(contentsOf: entries)
+
+        if deferFlush {
+            historyReplayInProgress = true
+            if pendingHistoryEntries.count >= Self.historyReplayFlushBatchSize {
+                flushPendingHistoryEntries(reason: "\(label) replay idx \(firstIndex)...\(lastIndex)")
+            }
+            return
+        }
+
+        if pendingHistoryEntries.count >= Self.historyFlushBatchSize {
+            flushPendingHistoryEntries(reason: "\(label) idx \(firstIndex)...\(lastIndex)")
+            return
+        }
+
+        if historyFlushTimer == nil {
+            historyFlushTimer = Timer.scheduledTimer(withTimeInterval: Self.historyFlushInterval, repeats: false) { [weak self] _ in
+                self?.flushPendingHistoryEntries(reason: "timer")
+            }
+        }
+    }
+
+    private func flushPendingHistoryEntries(reason: String) {
+        historyFlushTimer?.invalidate()
+        historyFlushTimer = nil
+
+        guard !pendingHistoryEntries.isEmpty else { return }
+
+        let batch = pendingHistoryEntries
+        pendingHistoryEntries.removeAll(keepingCapacity: true)
+        if batch.count >= 100 || reason == "detach" {
+            dlog("[SiBionics] flushing \(batch.count) buffered history entries (\(reason))")
+        }
+        onHistoryReadings?(batch)
     }
 
     // MARK: - Timeouts
@@ -1016,6 +1250,34 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             return
         }
         peripheral.writeValue(Data(data), for: writeChar, type: writeType)
+    }
+
+    private func consumePendingAlgorithmResetIfNeeded(for serial: String) {
+        let resetKey = "sibionics_reset_algorithm_\(serial)"
+        guard UserDefaults.standard.bool(forKey: resetKey) else { return }
+
+        UserDefaults.standard.removeObject(forKey: resetKey)
+        algorithmContext?.reset()
+        configureAlgorithmContext()
+        seedAlgorithmFromPersistedDeltasIfNeeded(for: serial, force: true)
+        dlog("[SiBionics] consumed soft algorithm reset request for \(serial) (history/index preserved)")
+    }
+
+    private func seedAlgorithmFromPersistedDeltasIfNeeded(for serial: String, force: Bool = false) {
+        guard let algorithmContext else { return }
+        if force == false && algorithmContext.currentLivePollDeltaMmol > 0.1 {
+            return
+        }
+
+        let deltas = lookupPersistedRecentDeltas?(serial) ?? []
+        guard !deltas.isEmpty else { return }
+
+        let sorted = deltas.sorted()
+        let median = sorted[sorted.count / 2]
+        guard median.isFinite, median > 0.5, median < 10 else { return }
+
+        algorithmContext.seedLivePollDeltaMmol(median)
+        dlog("[SiBionics] seeded live poll delta from persisted history: \(String(format: "%.2f", median)) mmol/L (samples=\(deltas.count))")
     }
 }
 

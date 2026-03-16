@@ -105,6 +105,9 @@ final class BLEManager: NSObject, ObservableObject {
     /// Called to look up how many readings are persisted for a given sensor serial.
     var lookupPersistedReadingCount: ((String) -> Int)?
 
+    /// Called to look up recent persisted display-minus-raw deltas for a sensor.
+    var lookupPersistedRecentDeltas: ((String) -> [Float])?
+
     /// Called when a sensor is forgotten/unbonded and should be marked as expired in the repository.
     var onSensorDeactivated: ((String) -> Void)?
 
@@ -130,6 +133,7 @@ final class BLEManager: NSObject, ObservableObject {
     private var connectedPeripheral: CBPeripheral?
     private var targetPeripheralID: UUID?
     private var reconnectTimer: Timer?
+    private var recentAdvertisementNames: [UUID: String] = [:]
     private let logger = Logger(subsystem: "com.iglucco", category: "BLE")
 
     /// Cache of discovered CBPeripheral objects, keyed by UUID.
@@ -251,6 +255,14 @@ final class BLEManager: NSObject, ObservableObject {
 
         sibionicsManager.lookupPersistedSensor = { [weak self] serial in
             self?.lookupPersistedSensor?(serial)
+        }
+
+        sibionicsManager.lookupPersistedReadingCount = { [weak self] serial in
+            self?.lookupPersistedReadingCount?(serial) ?? 0
+        }
+
+        sibionicsManager.lookupPersistedRecentDeltas = { [weak self] serial in
+            self?.lookupPersistedRecentDeltas?(serial) ?? []
         }
     }
 
@@ -906,6 +918,10 @@ final class BLEManager: NSObject, ObservableObject {
         let name = peripheral.name
             ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String
             ?? "Unknown"
+        let advertisementLocalName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        if let advertisementLocalName, !advertisementLocalName.isEmpty {
+            recentAdvertisementNames[peripheral.identifier] = advertisementLocalName
+        }
 
         // Filter: only process AiDex devices
         guard AiDexAdvertisement.isAiDexDevice(name: name) else { return false }
@@ -1077,9 +1093,15 @@ extension BLEManager: CBCentralManagerDelegate {
         // and not in the interactive scan flow — reduces noise)
         guard connectionState == .scanning else { return }
 
-        let name = peripheral.name ?? advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? "Unknown"
+        let advertisementLocalName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let name = peripheral.name ?? advertisementLocalName ?? "Unknown"
         let serviceUUIDs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         let sensorType = identifySensorType(from: serviceUUIDs, name: name)
+
+        if let advertisementLocalName, !advertisementLocalName.isEmpty {
+            recentAdvertisementNames[peripheral.identifier] = advertisementLocalName
+            UserDefaults.standard.set(advertisementLocalName, forKey: "sibionics_ble_local_name_\(peripheral.identifier.uuidString)")
+        }
 
         // Only show devices we can identify as CGM sensors
         guard sensorType != nil || name != "Unknown" else { return }
@@ -1103,6 +1125,9 @@ extension BLEManager: CBCentralManagerDelegate {
             if sensorType == .sibionics {
                 let serviceList = serviceUUIDs.map(\.uuidString).joined(separator: ", ")
                 dlog("BLE: SiBionics advertisement \(name) services=[\(serviceList)]")
+                if let advertisementLocalName {
+                    dlog("BLE: SiBionics advertisement local name=\(advertisementLocalName), peripheral.name=\(peripheral.name ?? "nil")")
+                }
 
                 if let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data {
                     let hex = manufacturerData.map { String(format: "%02X", $0) }.joined(separator: " ")
@@ -1161,7 +1186,13 @@ extension BLEManager: CBCentralManagerDelegate {
             dlog("BLE: delegating to SiBionicsSensorManager")
             // SiBionics: delegate everything to SiBionicsSensorManager
             // It will handle service discovery, handshake, and data parsing
-            sibionicsManager.attach(peripheral: peripheral, serial: sensorSerial, centralManager: centralManager)
+            sibionicsManager.attach(
+                peripheral: peripheral,
+                serial: sensorSerial,
+                centralManager: centralManager,
+                advertisedLocalName: recentAdvertisementNames[peripheral.identifier]
+                    ?? UserDefaults.standard.string(forKey: "sibionics_ble_local_name_\(peripheral.identifier.uuidString)")
+            )
         } else {
             // Generic path: discover all advertised services
             peripheral.delegate = self
@@ -1311,7 +1342,13 @@ extension BLEManager: CBCentralManagerDelegate {
                         if sensorType == .aidex {
                             aidexManager.attach(peripheral: peripheral, serial: sensorSerial, centralManager: centralManager)
                         } else if sensorType == .sibionics {
-                            sibionicsManager.attach(peripheral: peripheral, serial: sensorSerial, centralManager: centralManager)
+                            sibionicsManager.attach(
+                                peripheral: peripheral,
+                                serial: sensorSerial,
+                                centralManager: centralManager,
+                                advertisedLocalName: self.recentAdvertisementNames[peripheral.identifier]
+                                    ?? UserDefaults.standard.string(forKey: "sibionics_ble_local_name_\(peripheral.identifier.uuidString)")
+                            )
                         } else {
                             peripheral.delegate = self
                         }
