@@ -1454,4 +1454,57 @@ final class GlucoseRepository: ObservableObject {
 
         defaults.set(true, forKey: migrationKey)
     }
+
+    /// Migration v9 (SiBionics): purge rows and cached state after adjustment tree
+    /// slope fix (0.01 → 0.25). All prior readings were computed with a nearly-zero
+    /// calibration boost, producing values stuck near raw (~20-40 mg/dL) instead of
+    /// physiological glucose (~70-120 mg/dL).
+    func migrateSiBionicsAdjustmentTreeV16IfNeeded() {
+        let migrationKey = "sibionics_history_format_v9_adjustment_tree_v16"
+        guard !defaults.bool(forKey: migrationKey) else { return }
+
+        let sensors: [PersistedSensor]
+        do {
+            sensors = try modelContext.fetch(FetchDescriptor<PersistedSensor>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let sibionicsSerials = Set(sensors.filter { $0.sensorType == .sibionics }.map { $0.serial })
+        guard !sibionicsSerials.isEmpty else {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        let readings: [PersistedGlucoseReading]
+        do {
+            readings = try modelContext.fetch(FetchDescriptor<PersistedGlucoseReading>())
+        } catch {
+            defaults.set(true, forKey: migrationKey)
+            return
+        }
+
+        var deletedCount = 0
+        for reading in readings where sibionicsSerials.contains(reading.sensorSerial) {
+            modelContext.delete(reading)
+            deletedCount += 1
+        }
+
+        if deletedCount > 0 {
+            try? modelContext.save()
+
+            let allKeys = defaults.dictionaryRepresentation().keys
+            for key in allKeys where key.hasPrefix("sibionics_last_index_") || key.hasPrefix("sibionics_algorithm_context_v15_") {
+                defaults.removeObject(forKey: key)
+            }
+
+            glucoseHistory = []
+            currentReading = nil
+
+            print("[iGlucco] SiBionics migration v9: deleted \(deletedCount) readings after adjustment tree slope fix (0.01→0.25). History will re-fetch on next connection.")
+        }
+
+        defaults.set(true, forKey: migrationKey)
+    }
 }

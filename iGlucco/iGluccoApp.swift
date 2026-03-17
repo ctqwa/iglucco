@@ -95,6 +95,7 @@ struct iGluccoApp: App {
         repo.migrateSiBionicsAlgorithmContextV5IfNeeded()
         repo.migrateSiBionicsAlgorithmContextV6IfNeeded()
         repo.migrateSiBionicsAlgorithmContextV7IfNeeded()
+        repo.migrateSiBionicsAdjustmentTreeV16IfNeeded()
 
         let defaults = UserDefaults.standard
         var replayedSiBionicsSerials = Set<String>()

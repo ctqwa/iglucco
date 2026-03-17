@@ -1,19 +1,11 @@
 // iGlucco - iOS/Mac CGM Monitor
 // Views/Charts/GlucoseChartView.swift
-// Swift Charts glucose line chart with time range selector and target range overlay.
-// Supports 3 independent chart lines: Auto (calibrated), Raw (electrode), Sensor (pre-cal).
+// Scrollable Swift Charts glucose chart with time range selector, target range overlay,
+// statistics summary, and multi-line support (Auto/Raw/Sensor).
 
 import SwiftUI
 import Charts
 
-/// Main glucose chart with time range selector, target range overlay, and color-coded points.
-/// Supports 3 independently toggled chart lines:
-/// - Auto (green): factory-calibrated glucose (`point.value`) — what the official app shows
-/// - Raw (orange): raw electrode reading (`point.rawValue` = i1*10) — live F003 data only
-/// - Sensor (blue): pre-calibration sensor glucose (`point.sensorGlucose`) — from brief history
-///
-/// All lines use the same visual style (solid, uniform width). When only one line is
-/// enabled it becomes the primary line. Scrubbing shows values for ALL visible lines.
 struct GlucoseChartView: View {
     let data: [GlucosePoint]
     let targetLow: Float
@@ -21,82 +13,166 @@ struct GlucoseChartView: View {
     let unit: GlucoseUnit
     var showAuto: Bool = true
     var showRaw: Bool = false
-    var showDelta: Bool = false  // internally "delta" but now shows sensorGlucose as absolute line
+    var showDelta: Bool = false
     @Binding var selectedTimeRange: TimeRange
     var colorForValue: (Float) -> Color = { _ in .green }
 
     @State private var selectedPoint: GlucosePoint?
     @State private var rawSelectedDate: Date?
+    @State private var scrollPosition: Date = Date()
 
-    /// The number of enabled lines — used to determine if a single line should be primary.
-    private var enabledLineCount: Int {
-        (showAuto ? 1 : 0) + (showRaw ? 1 : 0) + (showDelta ? 1 : 0)
-    }
-
-    /// Uniform line width for all chart lines.
-    private var lineWidth: CGFloat { 2 }
+    private var lineWidth: CGFloat { 1.8 }
 
     var body: some View {
-        VStack(spacing: 8) {
-            // Time range picker
+        VStack(spacing: 12) {
             timeRangePicker
 
-            // Chart
             if data.isEmpty {
                 emptyState
             } else {
-                chart
-                    .frame(height: 220)
-                    .clipped()
-            }
+                // Stats bar
+                statsBar
+                    .padding(.horizontal, 4)
 
-            // Selected point detail (shows ALL visible lines)
-            if let point = selectedPoint {
-                selectedPointDetail(point)
+                // Chart
+                chartContent
+                    .frame(height: 260)
+                    .clipped()
+
+                // Scrub detail
+                if let point = selectedPoint {
+                    selectedPointDetail(point)
+                }
             }
         }
     }
 
     // MARK: - Filtered Data
 
-    /// Data points that have raw/pre-cal data for the Raw chart line.
-    /// Live: rawValue = i1*10 (electrode ADC). History: rawValue = sensorGlucose (pre-cal from 0x24).
-    private var rawFilteredData: [GlucosePoint] {
-        data.filter { $0.rawValue > 0 }
+    private var visibleData: [GlucosePoint] {
+        let cutoff = Date().addingTimeInterval(-selectedTimeRange.timeInterval)
+        return data.filter { $0.timestamp >= cutoff }
     }
 
-    /// Data points that have pre-calibration sensor glucose (sensorGlucose > 0).
+    private var autoData: [GlucosePoint] {
+        visibleData.filter { $0.value > 0 }
+    }
+
+    private var rawFilteredData: [GlucosePoint] {
+        visibleData.filter { $0.rawValue > 0 }
+    }
+
     private var sensorFilteredData: [GlucosePoint] {
-        data.filter { $0.sensorGlucose > 0 }
+        visibleData.filter { $0.sensorGlucose > 0 }
+    }
+
+    // MARK: - Stats
+
+    private var statsBar: some View {
+        let values = autoData.map(\.value)
+        let avg = values.isEmpty ? 0 : values.reduce(0, +) / Float(values.count)
+        let inRange = values.isEmpty ? 0 : Float(values.filter {
+            $0 >= unit.convert(targetLow) && $0 <= unit.convert(targetHigh)
+        }.count) / Float(values.count) * 100
+        let lo = values.min() ?? 0
+        let hi = values.max() ?? 0
+
+        return HStack(spacing: 16) {
+            statPill(label: "AVG", value: unit.format(avg), color: colorForValue(avg))
+            statPill(label: "TIR", value: String(format: "%.0f%%", inRange),
+                     color: inRange >= 70 ? .green : .orange)
+            statPill(label: "LOW", value: unit.format(lo), color: .red.opacity(0.8))
+            statPill(label: "HIGH", value: unit.format(hi), color: .orange)
+            Spacer()
+            Text("\(autoData.count) pts")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .font(.caption2)
+    }
+
+    private func statPill(label: String, value: String, color: Color) -> some View {
+        VStack(spacing: 1) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .fontWeight(.medium)
+                .monospacedDigit()
+                .foregroundStyle(color)
+        }
     }
 
     // MARK: - Chart
 
     @ViewBuilder
-    private var chart: some View {
+    private var chartContent: some View {
+        let chartStart = Date().addingTimeInterval(-selectedTimeRange.timeInterval)
+        let chartEnd = Date()
+
+        if selectedTimeRange.isScrollable {
+            scrollableChart(start: chartStart, end: chartEnd)
+        } else {
+            staticChart(start: chartStart, end: chartEnd)
+        }
+    }
+
+    @ViewBuilder
+    private func staticChart(start: Date, end: Date) -> some View {
+        chartBody
+            .chartXScale(domain: start...end)
+            .chartYScale(domain: yAxisRange)
+            .chartXAxis { xAxisContent }
+            .chartYAxis { yAxisContent }
+            .chartOverlay { proxy in
+                scrubOverlay(proxy: proxy)
+            }
+    }
+
+    @ViewBuilder
+    private func scrollableChart(start: Date, end: Date) -> some View {
+        chartBody
+            .chartXScale(domain: start...end)
+            .chartYScale(domain: yAxisRange)
+            .chartScrollableAxes(.horizontal)
+            .chartXVisibleDomain(length: selectedTimeRange.visibleWindowSeconds)
+            .chartScrollPosition(x: $scrollPosition)
+            .chartXAxis { xAxisContent }
+            .chartYAxis { yAxisContent }
+            .chartOverlay { proxy in
+                scrubOverlay(proxy: proxy)
+            }
+            .onAppear {
+                // Scroll to the most recent data
+                scrollPosition = Date().addingTimeInterval(TimeInterval(-selectedTimeRange.visibleWindowSeconds))
+            }
+            .onChange(of: selectedTimeRange) { _, _ in
+                scrollPosition = Date().addingTimeInterval(TimeInterval(-selectedTimeRange.visibleWindowSeconds))
+            }
+    }
+
+    private var chartBody: some View {
         Chart {
             // Target range band
             RectangleMark(
-                xStart: .value("Start", chartStartDate),
+                xStart: .value("Start", Date().addingTimeInterval(-selectedTimeRange.timeInterval)),
                 xEnd: .value("End", Date()),
                 yStart: .value("Low", unit.convert(targetLow)),
                 yEnd: .value("High", unit.convert(targetHigh))
             )
-            .foregroundStyle(.green.opacity(0.1))
+            .foregroundStyle(.green.opacity(0.08))
 
-            // Low threshold line
+            // Threshold lines
             RuleMark(y: .value("Target Low", unit.convert(targetLow)))
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [5, 3]))
-                .foregroundStyle(.red.opacity(0.5))
+                .lineStyle(StrokeStyle(lineWidth: 0.8, dash: [5, 4]))
+                .foregroundStyle(.red.opacity(0.4))
 
-            // High threshold line
             RuleMark(y: .value("Target High", unit.convert(targetHigh)))
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [5, 3]))
-                .foregroundStyle(.orange.opacity(0.5))
+                .lineStyle(StrokeStyle(lineWidth: 0.8, dash: [5, 4]))
+                .foregroundStyle(.orange.opacity(0.4))
 
-            // Auto line (calibrated glucose) — green, solid, uniform width
+            // Auto line
             if showAuto {
-                ForEach(data.filter { $0.value > 0 }) { point in
+                ForEach(autoData) { point in
                     LineMark(
                         x: .value("Time", point.timestamp),
                         y: .value("Glucose", point.value),
@@ -107,20 +183,20 @@ struct GlucoseChartView: View {
                     .interpolationMethod(.catmullRom)
                 }
 
-                // Data point dots (small, only when not too many points)
-                if data.count <= 100 {
-                    ForEach(data.filter { $0.value > 0 }) { point in
+                // Point dots for short ranges
+                if autoData.count <= 150 {
+                    ForEach(autoData) { point in
                         PointMark(
                             x: .value("Time", point.timestamp),
                             y: .value("Glucose", point.value)
                         )
                         .foregroundStyle(colorForValue(point.value))
-                        .symbolSize(16)
+                        .symbolSize(autoData.count <= 50 ? 16 : 8)
                     }
                 }
             }
 
-            // Raw line (sensor electrode reading) — orange, solid, uniform width
+            // Raw line
             if showRaw && !rawFilteredData.isEmpty {
                 ForEach(rawFilteredData) { point in
                     LineMark(
@@ -134,7 +210,7 @@ struct GlucoseChartView: View {
                 }
             }
 
-            // Sensor line (pre-calibration glucose = sensorGlucose) — blue, solid, uniform width
+            // Sensor line
             if showDelta && !sensorFilteredData.isEmpty {
                 ForEach(sensorFilteredData) { point in
                     LineMark(
@@ -148,13 +224,12 @@ struct GlucoseChartView: View {
                 }
             }
 
-            // Selection indicator — vertical rule + dot for each visible line
+            // Selection indicator
             if let selected = selectedPoint {
                 RuleMark(x: .value("Selected", selected.timestamp))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary.opacity(0.6))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
-                // Auto dot
                 if showAuto && selected.value > 0 {
                     PointMark(
                         x: .value("Time", selected.timestamp),
@@ -163,8 +238,6 @@ struct GlucoseChartView: View {
                     .foregroundStyle(.green)
                     .symbolSize(60)
                 }
-
-                // Raw dot
                 if showRaw && selected.rawValue > 0 {
                     PointMark(
                         x: .value("Time", selected.timestamp),
@@ -173,8 +246,6 @@ struct GlucoseChartView: View {
                     .foregroundStyle(.orange)
                     .symbolSize(60)
                 }
-
-                // Sensor dot (pre-calibration glucose)
                 if showDelta && selected.sensorGlucose > 0 {
                     PointMark(
                         x: .value("Time", selected.timestamp),
@@ -185,122 +256,137 @@ struct GlucoseChartView: View {
                 }
             }
         }
-        .chartYScale(domain: yAxisRange)
-        .chartXScale(domain: chartStartDate...Date())
-        .chartXAxis {
-            AxisMarks(values: .stride(by: xAxisStride, count: xAxisStrideCount)) { value in
-                AxisGridLine()
-                AxisValueLabel(format: xAxisFormat)
-            }
+    }
+
+    // MARK: - Axes
+
+    @AxisContentBuilder
+    private var xAxisContent: some AxisContent {
+        AxisMarks(values: .stride(by: xAxisStride, count: xAxisStrideCount)) { value in
+            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.3))
+                .foregroundStyle(.secondary.opacity(0.3))
+            AxisValueLabel(format: xAxisFormat)
+                .font(.caption2)
         }
-        .chartYAxis {
-            AxisMarks(position: .leading) { value in
-                AxisGridLine()
-                AxisValueLabel()
-            }
-        }
-        .chartOverlay { proxy in
-            GeometryReader { geometry in
-                Rectangle()
-                    .fill(Color.clear)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { drag in
-                                updateSelectedPoint(at: drag.location, proxy: proxy, geometry: geometry)
-                            }
-                            .onEnded { _ in
-                                selectedPoint = nil
-                                rawSelectedDate = nil
-                            }
-                    )
-            }
+    }
+
+    @AxisContentBuilder
+    private var yAxisContent: some AxisContent {
+        AxisMarks(position: .leading) { value in
+            AxisGridLine(stroke: StrokeStyle(lineWidth: 0.3))
+                .foregroundStyle(.secondary.opacity(0.3))
+            AxisValueLabel()
+                .font(.caption2)
         }
     }
 
     // MARK: - Time Range Picker
 
     private var timeRangePicker: some View {
-        HStack(spacing: 4) {
-            ForEach(TimeRange.allCases, id: \.self) { range in
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        selectedTimeRange = range
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(TimeRange.allCases, id: \.self) { range in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            selectedTimeRange = range
+                        }
+                    } label: {
+                        Text(range.rawValue)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                selectedTimeRange == range
+                                    ? Color.accentColor
+                                    : Color.platformSecondaryBackground
+                            )
+                            .foregroundStyle(selectedTimeRange == range ? .white : .secondary)
+                            .clipShape(Capsule())
                     }
-                } label: {
-                    Text(range.rawValue)
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(selectedTimeRange == range ? Color.accentColor : Color.clear)
-                        .foregroundStyle(selectedTimeRange == range ? .white : .secondary)
-                        .clipShape(Capsule())
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 4)
         }
-        .padding(.horizontal)
+    }
+
+    // MARK: - Scrub Overlay
+
+    private func scrubOverlay(proxy: ChartProxy) -> some View {
+        GeometryReader { geometry in
+            Rectangle()
+                .fill(Color.clear)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { drag in
+                            updateSelectedPoint(at: drag.location, proxy: proxy, geometry: geometry)
+                        }
+                        .onEnded { _ in
+                            selectedPoint = nil
+                            rawSelectedDate = nil
+                        }
+                )
+        }
     }
 
     // MARK: - Selected Point Detail
 
-    /// Shows values for ALL visible chart lines at the scrubbed position.
     private func selectedPointDetail(_ point: GlucosePoint) -> some View {
-        let hasRaw = point.rawValue > 0
-        let hasSensor = point.sensorGlucose > 0
-
-        return HStack {
-            // Auto value
+        HStack {
             if showAuto && point.value > 0 {
                 HStack(spacing: 2) {
                     Circle().fill(.green).frame(width: 6, height: 6)
                     Text(unit.format(point.value))
-                        .font(.headline.monospacedDigit())
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(colorForValue(point.value))
                 }
             }
 
-            // Raw value
-            if showRaw && hasRaw {
-                if showAuto {
-                    Text("|").font(.caption).foregroundStyle(.tertiary)
-                }
+            if showRaw && point.rawValue > 0 {
+                if showAuto { Text("|").font(.caption2).foregroundStyle(.quaternary) }
                 HStack(spacing: 2) {
                     Circle().fill(.orange).frame(width: 6, height: 6)
                     Text(unit.format(point.rawValue))
-                        .font(.headline.monospacedDigit())
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.orange)
                 }
             }
 
-            // Sensor value (pre-calibration glucose)
-            if showDelta && hasSensor {
-                if showAuto || showRaw {
-                    Text("|").font(.caption).foregroundStyle(.tertiary)
-                }
+            if showDelta && point.sensorGlucose > 0 {
+                if showAuto || showRaw { Text("|").font(.caption2).foregroundStyle(.quaternary) }
                 HStack(spacing: 2) {
                     Circle().fill(.blue).frame(width: 6, height: 6)
                     Text(unit.format(point.sensorGlucose))
-                        .font(.headline.monospacedDigit())
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.blue)
                 }
             }
 
             Text(unit.label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
 
             Spacer()
 
-            Text(point.timestamp, format: .dateTime.hour().minute())
-                .font(.caption)
+            Text(point.timestamp, format: scrubDateFormat)
+                .font(.caption2)
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal)
-        .padding(.vertical, 4)
-        .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 4)
+    }
+
+    private var scrubDateFormat: Date.FormatStyle {
+        switch selectedTimeRange {
+        case .h1, .h3, .h6, .h12:
+            return .dateTime.hour().minute()
+        default:
+            return .dateTime.month(.abbreviated).day().hour().minute()
+        }
     }
 
     // MARK: - Empty State
@@ -318,33 +404,18 @@ struct GlucoseChartView: View {
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
         }
-        .frame(height: 220)
+        .frame(height: 260)
         .frame(maxWidth: .infinity)
     }
 
     // MARK: - Helpers
 
-    private var chartStartDate: Date {
-        Date().addingTimeInterval(-selectedTimeRange.timeInterval)
-    }
-
     private var yAxisRange: ClosedRange<Float> {
         var allValues: [Float] = []
-
-        if showAuto {
-            allValues.append(contentsOf: data.filter { $0.value > 0 }.map(\.value))
-        }
-        if showRaw {
-            allValues.append(contentsOf: rawFilteredData.map(\.rawValue))
-        }
-        if showDelta {
-            allValues.append(contentsOf: sensorFilteredData.map(\.sensorGlucose))
-        }
-
-        // Fallback if no data or no lines enabled
-        if allValues.isEmpty {
-            allValues = data.map(\.value)
-        }
+        if showAuto { allValues.append(contentsOf: autoData.map(\.value)) }
+        if showRaw { allValues.append(contentsOf: rawFilteredData.map(\.rawValue)) }
+        if showDelta { allValues.append(contentsOf: sensorFilteredData.map(\.sensorGlucose)) }
+        if allValues.isEmpty { allValues = visibleData.map(\.value) }
 
         let minVal = min(allValues.min() ?? 40, unit.convert(40))
         let maxVal = max(allValues.max() ?? 300, unit.convert(300))
@@ -358,6 +429,7 @@ struct GlucoseChartView: View {
         case .h3, .h6: return .hour
         case .h12, .h24: return .hour
         case .d3: return .day
+        case .w1, .w2, .all: return .day
         }
     }
 
@@ -369,6 +441,9 @@ struct GlucoseChartView: View {
         case .h12: return 3
         case .h24: return 6
         case .d3: return 1
+        case .w1: return 1
+        case .w2: return 2
+        case .all: return 3
         }
     }
 
@@ -378,34 +453,51 @@ struct GlucoseChartView: View {
             return .dateTime.hour().minute()
         case .h24, .d3:
             return .dateTime.weekday(.abbreviated).hour()
+        case .w1, .w2, .all:
+            return .dateTime.month(.abbreviated).day()
         }
     }
 
     private func updateSelectedPoint(at location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) {
-        let xPosition = location.x - geometry[proxy.plotFrame!].origin.x
+        guard let plotFrame = proxy.plotFrame else { return }
+        let xPosition = location.x - geometry[plotFrame].origin.x
         guard let date: Date = proxy.value(atX: xPosition) else { return }
         rawSelectedDate = date
 
-        // Find closest data point
-        let closest = data.min(by: {
+        let searchData = visibleData
+        let closest = searchData.min(by: {
             abs($0.timestamp.timeIntervalSince(date)) < abs($1.timestamp.timeIntervalSince(date))
         })
         selectedPoint = closest
     }
 }
 
+// MARK: - Platform Compatibility
+
+#if os(iOS)
+private let secondarySystemBackground = UIColor.secondarySystemBackground
+#else
+private let secondarySystemBackground = NSColor.controlBackgroundColor
+#endif
+
+extension Color {
+    fileprivate static var platformSecondaryBackground: Color {
+        Color(secondarySystemBackground)
+    }
+}
+
 #Preview {
-    let sampleData = (0..<50).map { i -> GlucosePoint in
+    let sampleData = (0..<200).map { i -> GlucosePoint in
         let auto = Float.random(in: 80...200)
         return GlucosePoint(
             value: auto,
             rawValue: auto - Float.random(in: 5...15),
-            timestamp: Date().addingTimeInterval(TimeInterval(-i * 180)),
+            timestamp: Date().addingTimeInterval(TimeInterval(-i * 300)),
             rate: Float.random(in: -2...2),
             sensorSerial: "ABC123",
             rawI1: Float.random(in: 5...20),
             rawI2: Float.random(in: 20...40),
-            sensorGlucose: auto + Float.random(in: -10...5)  // pre-cal value near auto
+            sensorGlucose: auto + Float.random(in: -10...5)
         )
     }
 

@@ -153,6 +153,16 @@ final class DashboardViewModel: ObservableObject {
         repository.$chartShowDelta
             .receive(on: DispatchQueue.main)
             .assign(to: &$chartShowDelta)
+
+        // Re-fetch when time range changes (so longer ranges load more data)
+        $selectedTimeRange
+            .dropFirst()
+            .removeDuplicates()
+            .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshChartData()
+            }
+            .store(in: &cancellables)
     }
 
     private func bindBLEManager() {

@@ -175,6 +175,9 @@ enum TimeRange: String, CaseIterable, Codable {
     case h12 = "12H"
     case h24 = "24H"
     case d3 = "3D"
+    case w1 = "1W"
+    case w2 = "2W"
+    case all = "ALL"
 
     var hours: Int {
         switch self {
@@ -184,11 +187,39 @@ enum TimeRange: String, CaseIterable, Codable {
         case .h12: return 12
         case .h24: return 24
         case .d3: return 72
+        case .w1: return 168
+        case .w2: return 336
+        case .all: return 432  // 18 days
         }
     }
 
     var timeInterval: TimeInterval {
         TimeInterval(hours * 3600)
+    }
+
+    /// How wide the visible window should be when scrolling (in seconds).
+    /// For short ranges the whole range is visible; for long ranges we show a
+    /// comfortable window and let the user scroll.
+    var visibleWindowSeconds: Int {
+        switch self {
+        case .h1: return 3600
+        case .h3: return 3 * 3600
+        case .h6: return 6 * 3600
+        case .h12: return 12 * 3600
+        case .h24: return 24 * 3600
+        case .d3: return 72 * 3600
+        case .w1: return 24 * 3600      // scroll through 1 day at a time
+        case .w2: return 2 * 24 * 3600  // scroll through 2 days at a time
+        case .all: return 3 * 24 * 3600 // scroll through 3 days at a time
+        }
+    }
+
+    /// Whether this range should enable horizontal scrolling.
+    var isScrollable: Bool {
+        switch self {
+        case .h1, .h3, .h6, .h12, .h24, .d3: return false
+        case .w1, .w2, .all: return true
+        }
     }
 }
 

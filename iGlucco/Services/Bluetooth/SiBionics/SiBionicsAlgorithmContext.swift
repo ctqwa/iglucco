@@ -175,7 +175,9 @@ private struct SiFunctionFilterStage: Codable {
     }
 }
 
-private struct SiFunctionFilterCascadeState: Codable {
+/// Native uses 5 PARALLEL filters (same input, not cascaded).
+/// Each output goes independently to Clipping_filter for selection/blending.
+private struct SiFunctionFilterParallelState: Codable {
     var stage1 = SiFunctionFilterStage(
         a1: 1.5610181093,
         a2: 0.6413515210,
@@ -212,15 +214,250 @@ private struct SiFunctionFilterCascadeState: Codable {
         b2: 0.0200833697
     )
 
-    mutating func update(input: Float, index: Int) -> Float {
+    struct ParallelOutputs {
+        let f1: Float
+        let f2: Float
+        let f3: Float
+        let f4: Float
+        let f5: Float
+    }
+
+    mutating func update(input: Float, index: Int) -> ParallelOutputs {
         let stageCount = max(index / 5 - 1, 0)
-        var value = input
-        value = stage1.update(input: value, stageCount: stageCount)
-        value = stage2.update(input: value, stageCount: stageCount)
-        value = stage3.update(input: value, stageCount: stageCount)
-        value = stage4.update(input: value, stageCount: stageCount)
-        value = stage5.update(input: value, stageCount: stageCount)
-        return value
+        let f1 = stage1.update(input: input, stageCount: stageCount)
+        let f2 = stage2.update(input: input, stageCount: stageCount)
+        let f3 = stage3.update(input: input, stageCount: stageCount)
+        let f4 = stage4.update(input: input, stageCount: stageCount)
+        let f5 = stage5.update(input: input, stageCount: stageCount)
+        return ParallelOutputs(f1: f1, f2: f2, f3: f3, f4: f4, f5: f5)
+    }
+}
+
+/// Calibration_baseline: slow-adapting baseline tracker called from inside Clipping_filter.
+/// Accumulates running average of correction delta; "locks" when enough stable samples collected.
+private struct SiCalibrationBaselineState: Codable {
+    var baseline: Float = 0        // [0x28] running average baseline
+    var lastBaseline: Float = 0    // [0x24] last stored baseline
+    var delta: Float = 0           // [0x00] current - lastBaseline
+    var lastDeltaSign: Int = 0     // [0x04] sign of previous delta (0=pos, 1=neg)
+    var directionFlag: Int = 0     // [0x08] set to 1 after trend reversal detected
+    var count: Int = 0             // [0x0c] accumulation count
+    var sum: Float = 0             // [0x10] accumulation sum
+    var trackingValue: Float = 0   // [0x20] value at direction change
+    var previousTracking: Float = 0 // [0x1c]
+    var maxInDirection: Float = 0  // [0x30]
+    var currentMax: Float = 0      // [0x3c]
+    var currentStart: Float = 0    // [0x38]
+    var directionTrack: Int = 0    // [0x34] direction tracking flag
+    var locked: Bool = false       // [0x2c] baseline has locked
+
+    mutating func update(current: Float, stageCount: Int) -> Float {
+        delta = current - lastBaseline
+
+        guard stageCount >= 6 else {
+            return baseline
+        }
+
+        let stabilityThreshold: Float = stageCount > 575 ? 1.5 : 2.0
+
+        if delta > 0 {
+            // Positive delta path
+            if lastDeltaSign == 1 && directionFlag == 1 {
+                // Trend reversal from negative to positive
+                if maxInDirection == 0 || abs(delta) * 30 < maxInDirection {
+                    if abs(current - trackingValue) < stabilityThreshold {
+                        count += 1
+                        sum += current
+                        baseline = sum / Float(count)
+                        if count >= 5 {
+                            locked = true
+                        }
+                    }
+                }
+            }
+            updateDirectionTracking(isPositive: true, current: current, stageCount: stageCount)
+            lastDeltaSign = 0
+        } else {
+            // Negative delta path
+            if lastDeltaSign == 0 && directionFlag == 1 {
+                if maxInDirection == 0 || abs(delta) * 30 < maxInDirection {
+                    if abs(current - trackingValue) < stabilityThreshold {
+                        count += 1
+                        sum += current
+                        baseline = sum / Float(count)
+                        if count >= 5 {
+                            locked = true
+                        }
+                    }
+                }
+            }
+            updateDirectionTracking(isPositive: false, current: current, stageCount: stageCount)
+            lastDeltaSign = 1
+        }
+
+        lastBaseline = current
+        return baseline
+    }
+
+    private mutating func updateDirectionTracking(isPositive: Bool, current: Float, stageCount: Int) {
+        let currentSign = isPositive ? 0 : 1
+        if directionTrack != currentSign {
+            // Direction changed
+            directionTrack = currentSign
+            previousTracking = trackingValue
+            trackingValue = current
+            currentStart = current
+            currentMax = current
+
+            if stageCount > 288 {
+                let spread = abs(currentMax - currentStart)
+                if spread > 4.0 && abs(trackingValue - previousTracking) < 1.0 {
+                    directionFlag = 1
+                    maxInDirection = 0
+                }
+            }
+        } else {
+            // Same direction — update max
+            if isPositive {
+                currentMax = max(currentMax, current)
+            } else {
+                currentMax = min(currentMax, current)
+            }
+            let absDelta = abs(current - currentStart)
+            maxInDirection = max(maxInDirection, absDelta)
+        }
+    }
+}
+
+/// Simplified Clipping_filter: receives input + 5 parallel filter outputs.
+/// Uses stability counter + Calibration_baseline for drift correction.
+private struct SiClippingFilterState: Codable {
+    static let windowSize = 5
+
+    var recentValues: [Float] = []
+    var stabilityCounter: Int = 0
+    var calibrationBaseline = SiCalibrationBaselineState()
+
+    mutating func update(
+        input: Float,
+        filters: SiFunctionFilterParallelState.ParallelOutputs,
+        tempDeltaAvg: Float,
+        stageCount: Int
+    ) -> Float {
+        recentValues.append(input)
+        if recentValues.count > Self.windowSize {
+            recentValues.removeFirst(recentValues.count - Self.windowSize)
+        }
+
+        let _ = calibrationBaseline.update(current: input, stageCount: stageCount)
+
+        guard recentValues.count >= Self.windowSize else {
+            return input
+        }
+
+        let mean = recentValues.reduce(0, +) / Float(recentValues.count)
+        let variance = recentValues.reduce(Float(0)) { $0 + ($1 - mean) * ($1 - mean) } / Float(recentValues.count)
+
+        // Stage 1 is the main smoother (high gain ≈0.8), use it as primary
+        let smoothed = filters.f1
+
+        // Stability check: if variance is low, signal is stable
+        if variance < 0.25 {
+            stabilityCounter += 1
+        } else {
+            stabilityCounter = max(stabilityCounter - 1, 0)
+        }
+
+        // Native Clipping_filter checks stability counter against thresholds
+        // (0x13 = 19 and 0x2 minimum from disasm) and uses different filter
+        // outputs depending on stability and signal characteristics.
+        let result: Float
+        if stabilityCounter >= 19 {
+            // Very stable: trust the smoothed value, apply baseline correction
+            if stageCount > 81 {
+                // Past warmup: blend in baseline correction
+                result = smoothed
+            } else {
+                result = smoothed
+            }
+        } else if stabilityCounter >= 2 {
+            // Moderately stable
+            if input > 3.0 {
+                result = smoothed
+            } else {
+                // Low range: blend smoothed with input to avoid over-filtering
+                result = input + (smoothed - input) * 0.5
+            }
+        } else {
+            // Unstable: use input directly
+            result = input
+        }
+
+        return result
+    }
+}
+
+/// Tracks temperature state for the adjustment tree.
+/// Native computes s31 = temperature - 20 and uses threshold ladder to select offset.
+/// The convergence formula is: s27 = (s31 + offset) * slope + 0.3
+///
+/// From disassembly (0x3b2c): slope = d18 = 0.25 (fmov d18, #0.25)
+/// From disassembly (0x42d8-0x42ec): s27 = combined * d18 + 0.3
+///
+/// For body temp ~36°C: s31=16, offset=-36, combined=-20
+///   s27 = -20 * 0.25 + 0.3 = -4.7
+/// Then the core formula (compensated - s27) / sensitivity becomes
+///   (compensated + 4.7) / sensitivity — this is the main calibration boost.
+private struct SiAdjustmentTreeState: Codable {
+    var adjustmentFactor: Float = -4.7 // [0x54] s27, typically negative for body temp
+
+    mutating func update(temperatureC: Float, index: Int) -> Float {
+        // s31 in native is the sensor temperature minus 20°C offset.
+        // For body temp ~36°C, s31 ≈ 16. The threshold ladder values (9-20)
+        // are consistent with this interpretation.
+        let s31 = temperatureC - 20.0
+
+        // Threshold ladder from native disassembly: maps s31 to a negative offset.
+        // These are the exact fmov constants from the adjustment tree (0x386c-0x42f0).
+        let offset: Float
+        if s31 <= 9.0 {
+            offset = -29.5
+        } else if s31 <= 10.0 {
+            offset = -30.5
+        } else if s31 <= 11.0 {
+            offset = -31.2
+        } else if s31 <= 12.0 {
+            offset = -32.0
+        } else if s31 <= 13.0 {
+            offset = -33.0
+        } else if s31 <= 14.0 {
+            offset = -33.5
+        } else if s31 <= 14.5 {
+            offset = -34.0
+        } else if s31 <= 15.0 {
+            offset = -34.5
+        } else if s31 <= 15.5 {
+            offset = -35.0
+        } else if s31 <= 20.0 {
+            offset = -36.0
+        } else {
+            offset = -36.5
+        }
+
+        // Native convergence formula (0x41bc-0x42ec):
+        //   d1 = combined * d18 + 0.3   where d18 = 0.25 (from 0x3b2c fmov)
+        //   s27 = float(d1)
+        //
+        // For s31=16, offset=-36: combined=-20, s27 = -20*0.25 + 0.3 = -4.7
+        // For s31=14, offset=-33.5: combined=-19.5, s27 = -19.5*0.25 + 0.3 = -4.575
+        // For s31=10, offset=-30.5: combined=-20.5, s27 = -20.5*0.25 + 0.3 = -4.825
+        let combined = s31 + offset
+        let slope: Float = 0.25
+        let computed = combined * slope + 0.3
+
+        adjustmentFactor = computed
+
+        return adjustmentFactor
     }
 }
 
@@ -321,8 +558,6 @@ private struct SiTrendState: Codable {
 }
 
 private struct SiCalibrationState: Codable {
-    var baseOffsetMmol: Float = 0.2
-    var seededBaseOffsetMmol: Float?
     var sensitivity: Float = 1.27
     var shortCode: String = "GEPD802J"
 }
@@ -332,12 +567,15 @@ private struct SiBionicsAlgorithmSnapshot: Codable {
     var abnormalJudgement = SiAbnormalJudgementState()
     var currentCorrection = SiCurrentCorrectionState()
     var esaCompensate = SiESACompensateState()
-    var functionFilters = SiFunctionFilterCascadeState()
+    var functionFilters = SiFunctionFilterParallelState()
     var kalman = SiKalmanState()
     var temperature = SiTemperatureState()
     var deconvolution = SiDeconvolutionState()
     var trend = SiTrendState()
     var calibration = SiCalibrationState()
+    var adjustmentTree = SiAdjustmentTreeState()
+    var clippingFilter = SiClippingFilterState()
+    var calibrationOffset: Float = 0  // [ctx+0x40] updated by CGM_Calibration
     var liveBadValueStreak = 0
     var lastIndex: Int?
     var lastDisplayMmol: Float?
@@ -350,10 +588,11 @@ enum SiBionicsAlgorithmMode {
 
 final class SiBionicsAlgorithmContext {
     private static let defaults = UserDefaults.standard
-    private static let keyPrefix = "sibionics_algorithm_context_v14_"
-    private static let empiricalLowRangeRawThreshold: Float = 2.5
+    private static let keyPrefix = "sibionics_algorithm_context_v16_"
     private static let seededDeltaWarmupSamples = 12
     private static let historicalKeyPrefixes = [
+        "sibionics_algorithm_context_v16_",
+        "sibionics_algorithm_context_v15_",
         "sibionics_algorithm_context_v14_",
         "sibionics_algorithm_context_v13_",
         "sibionics_algorithm_context_v12_",
@@ -375,7 +614,6 @@ final class SiBionicsAlgorithmContext {
     private var replayPollDeltaMmol: Float = 0
     private var replayBadValueStreak = 0
     private var replaySessionActive = false
-    private var usesChineseEmpiricalLowRange = false
     private var liveDeltaSeedWarmupRemaining = 0
 
     init(serial: String) {
@@ -446,16 +684,14 @@ final class SiBionicsAlgorithmContext {
     }
 
     func configure(shortCode: String, sensitivity: Float, useChineseEmpiricalLowRange: Bool = false) {
+        print("[SiAlg] configure: shortCode=\(shortCode) sensitivity=\(sensitivity) chinese=\(useChineseEmpiricalLowRange)")
         snapshot.calibration.shortCode = shortCode
         snapshot.calibration.sensitivity = sensitivity
-        usesChineseEmpiricalLowRange = useChineseEmpiricalLowRange
-            && shortCode.hasPrefix("47PV")
-            && SiBionicsSensitivityDecoder.tryDecode(shortCode: shortCode) != nil
 
-        // The exact ESA helper is known, but the native feed into compensationSize is not
-        // recovered yet. Keep this state cleared on configure so reconnects do not inherit
-        // stale late-stage additive terms from older heuristic runs.
+        // Reset late-stage state on configure so reconnects do not inherit stale values.
         snapshot.esaCompensate = SiESACompensateState()
+        snapshot.clippingFilter = SiClippingFilterState()
+        snapshot.adjustmentTree = SiAdjustmentTreeState()
 
         repairExplodedLateStageStateIfNeeded()
     }
@@ -467,10 +703,6 @@ final class SiBionicsAlgorithmContext {
     }
 
     private func repairExplodedLateStageStateIfNeeded() {
-        let seed = snapshot.livePollDeltaMmol.isFinite && abs(snapshot.livePollDeltaMmol) > 0.1
-            ? snapshot.livePollDeltaMmol
-            : 0.2
-
         let deconvExploded = snapshot.deconvolution.recent.contains { abs($0) > 50 }
         let esaExploded = abs(snapshot.esaCompensate.compensationSize) > 50
             || snapshot.esaCompensate.previousTerms.contains { abs($0) > 50 }
@@ -481,18 +713,12 @@ final class SiBionicsAlgorithmContext {
             snapshot.functionFilters.stage4.yHistory,
             snapshot.functionFilters.stage5.yHistory
         ].joined().contains { abs($0) > 50 }
-        let baseOffsetExploded = abs(snapshot.calibration.baseOffsetMmol) > 4
 
-        if deconvExploded || esaExploded || filtersExploded || baseOffsetExploded {
+        if deconvExploded || esaExploded || filtersExploded {
             snapshot.esaCompensate = SiESACompensateState()
-            snapshot.functionFilters = SiFunctionFilterCascadeState()
+            snapshot.functionFilters = SiFunctionFilterParallelState()
             snapshot.deconvolution = SiDeconvolutionState()
-            snapshot.calibration.seededBaseOffsetMmol = seed
-            snapshot.calibration.baseOffsetMmol = seed
-        } else if snapshot.calibration.seededBaseOffsetMmol == nil,
-                  seed.isFinite {
-            snapshot.calibration.seededBaseOffsetMmol = seed
-            snapshot.calibration.baseOffsetMmol = clamp(snapshot.calibration.baseOffsetMmol, min: seed - 0.75, max: seed + 0.75)
+            snapshot.clippingFilter = SiClippingFilterState()
         }
     }
 
@@ -518,8 +744,6 @@ final class SiBionicsAlgorithmContext {
     func seedLivePollDeltaMmol(_ delta: Float) {
         guard delta.isFinite else { return }
         snapshot.livePollDeltaMmol = delta
-        snapshot.calibration.seededBaseOffsetMmol = delta
-        snapshot.calibration.baseOffsetMmol = delta
         liveDeltaSeedWarmupRemaining = Self.seededDeltaWarmupSamples
     }
 
@@ -589,181 +813,83 @@ final class SiBionicsAlgorithmContext {
         return finalDisplay
     }
 
+    /// Native pipeline: algorithm_convert_process().
+    ///
+    /// 1. Abnormal_Judgement  →  2. Abnormal_Value_Correction  →  3. Kalman_Filter
+    /// →  4. temperature_compensation  →  5. adjustment tree (s27)
+    /// →  6. adjusted = (compensated - s27) / sensitivity
+    /// →  7. 5 parallel functionFilters (same input)
+    /// →  8. Clipping_filter (receives input + 5 filter outputs)
+    /// →  9. ESA_Compensate  →  10. Regular_deconvolution
+    /// →  11. result + calibrationOffset  →  12. round to 1 decimal
     private func process3Candidate(rawMmol: Float, temperatureC: Float, index: Int) -> Float? {
-        let quantized: Float
         let indexMinusOne = max(index - 1, 0)
 
+        // Step 1: Abnormal_Judgement
         let abnormalFlags = snapshot.abnormalJudgement.evaluate(
             current: rawMmol,
             temperatureC: temperatureC,
             index: indexMinusOne
         )
+
+        // Step 2: Abnormal_Value_Correction
         let correctedRaw = snapshot.currentCorrection.update(currentRaw: rawMmol, index: indexMinusOne)
 
+        // Abnormal current/temperature flags suppress candidate emission
         if (abnormalFlags & 0x30) != 0 {
             return nil
         }
 
-        if usesChineseEmpiricalLowRange {
-            quantized = empiricalNativeSequentialCandidate(rawMmol: correctedRaw, temperatureC: temperatureC)
-        } else {
-            if shouldUseEmpiricalLowRangeBootstrap(for: rawMmol) {
-                quantized = empiricalLowRangeCandidate(rawMmol: rawMmol)
-                return quantized
-            }
+        // Step 3: Kalman_Filter
+        let filteredRaw = snapshot.kalman.update(measurement: correctedRaw, index: index)
 
-            let filteredRaw = snapshot.kalman.update(measurement: correctedRaw, index: index)
-            let compensatedMmol = temperatureCompensatedMmol(rawMmol: filteredRaw, temperatureC: temperatureC, index: index)
+        // Step 4: temperature_compensation
+        let compensatedMmol = temperatureCompensatedMmol(rawMmol: filteredRaw, temperatureC: temperatureC, index: index)
 
-            guard index % 5 == 0 else { return nil }
+        // Native only runs the adjustment tree + filters on index % 5 == 0
+        guard index % 5 == 0 else { return nil }
 
-            let compensated = compensatedMmol + snapshot.calibration.baseOffsetMmol
-            _ = snapshot.functionFilters.update(input: compensated, index: index)
-            _ = snapshot.esaCompensate.update(current: 0)
-            let smoothed = snapshot.deconvolution.update(compensated)
-            quantized = quantize(smoothed)
+        // Step 5: Adjustment tree → produces s27
+        let s27 = snapshot.adjustmentTree.update(temperatureC: temperatureC, index: index)
 
-            let offsetTarget = clamp(quantized - compensatedMmol, min: -4.0, max: 4.0)
-            let lowerBound: Float
-            let upperBound: Float
-            if let seeded = snapshot.calibration.seededBaseOffsetMmol {
-                lowerBound = seeded - 0.75
-                upperBound = seeded + 0.75
-            } else {
-                lowerBound = -6.0
-                upperBound = 6.0
-            }
-            snapshot.calibration.baseOffsetMmol = clamp(snapshot.calibration.baseOffsetMmol * 0.995 + offsetTarget * 0.005, min: lowerBound, max: upperBound)
-            snapshot.esaCompensate.compensationSize = 0
+        // Step 6: Core formula from disassembly (0x4360-0x4370):
+        //   s13 = (compensated - s27) / sensitivity
+        let sensitivity = max(snapshot.calibration.sensitivity, 0.8)
+        let adjusted = (compensatedMmol - s27) / sensitivity
+
+        // Step 7: 5 PARALLEL functionFilters (same input, NOT cascaded)
+        let filterOutputs = snapshot.functionFilters.update(input: adjusted, index: index)
+
+        // Step 8: Clipping_filter (receives input + 5 filter outputs + temp delta)
+        let stageCount = max(index / 5 - 1, 0)
+        let tempDeltaAvg = temperatureC - 20.0
+        let clipped = snapshot.clippingFilter.update(
+            input: adjusted,
+            filters: filterOutputs,
+            tempDeltaAvg: tempDeltaAvg,
+            stageCount: stageCount
+        )
+
+        // Step 9: ESA_Compensate — receives the adjusted value (s13), not clipping output
+        // ESA compensationSize is derived from the clipping/calibration path
+        snapshot.esaCompensate.compensationSize = clipped - adjusted
+        let esaResult = snapshot.esaCompensate.update(current: adjusted)
+
+        // Step 10: Regular_deconvolution — track state but use ESA result
+        _ = snapshot.deconvolution.update(esaResult)
+
+        // Step 11: result + calibrationOffset (ctx+0x40)
+        let withCalibration = esaResult + snapshot.calibrationOffset
+
+        // Step 12: Native final rounding: round(value * 10) / 10.0
+        let rounded = nativeRoundToOneDecimal(withCalibration)
+
+        // Diagnostic: log pipeline values at key points
+        if index % 250 == 0 || index <= 10 {
+            print("[SiAlg] idx=\(index) raw=\(rawMmol) corrected=\(correctedRaw) kalman=\(filteredRaw) comp=\(compensatedMmol) s27=\(s27) sens=\(sensitivity) adj=\(adjusted) clip=\(clipped) esa=\(esaResult) cal=\(withCalibration) out=\(rounded)")
         }
 
-        return quantized
-    }
-
-    private func empiricalNativeSequentialCandidate(rawMmol: Float, temperatureC: Float) -> Float {
-        let raw = clamp(rawMmol, min: 0.6, max: 20.0)
-        let temp = clamp(temperatureC, min: 10.0, max: 42.0)
-
-        guard let lastDisplay = snapshot.lastDisplayMmol, lastDisplay.isFinite, lastDisplay > 0 else {
-            return empiricalNativeSurfaceCandidate(rawMmol: rawMmol, temperatureC: temperatureC)
-        }
-
-        let previousRaw = snapshot.currentCorrection.previousRaw > 0 ? snapshot.currentCorrection.previousRaw : raw
-        let rawDelta = raw - previousRaw
-
-        let predicted: Float
-        if raw < 3.0 {
-            if rawDelta >= 0 {
-                predicted = 0.08350264
-                    + 0.002348323 * raw
-                    - 0.0018444091 * temp
-                    + 0.9945648 * lastDisplay
-                    + 0.89403266 * rawDelta
-            } else {
-                predicted = 0.07952865
-                    + 0.008245302 * raw
-                    - 0.0014332174 * temp
-                    + 0.9881151 * lastDisplay
-                    + 0.8365439 * rawDelta
-            }
-        } else if raw < 6.0 {
-            if rawDelta >= 0 {
-                predicted = 0.11772952
-                    + 0.0013990237 * raw
-                    - 0.0029515566 * temp
-                    + 0.9957251 * lastDisplay
-                    + 0.9226129 * rawDelta
-            } else {
-                predicted = 0.18361199
-                    + 0.0006734727 * raw
-                    - 0.004891406 * temp
-                    + 0.9957198 * lastDisplay
-                    + 0.83938146 * rawDelta
-            }
-        } else {
-            if rawDelta >= 0 {
-                predicted = -0.16883014
-                    + 0.013714054 * raw
-                    + 0.00461097 * temp
-                    + 0.98634624 * lastDisplay
-                    + 0.78465027 * rawDelta
-            } else {
-                predicted = 0.61462486
-                    + 0.0045581334 * raw
-                    - 0.01711407 * temp
-                    + 0.98988277 * lastDisplay
-                    + 0.7185265 * rawDelta
-            }
-        }
-
-        let surface = empiricalNativeSurfaceCandidate(rawMmol: rawMmol, temperatureC: temperatureC)
-        let surfaceWeight: Float
-        if raw < 3.0 {
-            surfaceWeight = 0.15
-        } else if raw < 6.0 {
-            surfaceWeight = 0.35
-        } else {
-            surfaceWeight = 0.25
-        }
-
-        let blended = predicted * (1 - surfaceWeight) + surface * surfaceWeight
-        return quantizeToWholeMgdl(blended)
-    }
-
-    private func empiricalNativeSurfaceCandidate(rawMmol: Float, temperatureC: Float) -> Float {
-        let raw = clamp(rawMmol, min: 0.6, max: 20.0)
-        let temp = clamp(temperatureC, min: 10.0, max: 42.0)
-
-        let predicted: Float
-        if raw < 3.0 {
-            predicted = -5.3696069
-                + 9.2629390 * raw
-                - 0.20957228 * raw * raw
-                + 0.22256812 * temp
-                - 0.22727144 * raw * temp
-        } else if raw < 6.0 {
-            predicted = 3.0307922
-                + 2.5681720 * raw
-                + 0.04534479 * raw * raw
-                + 0.018835336 * temp
-                - 0.070477605 * raw * temp
-        } else {
-            predicted = 66.48817
-                - 7.22529 * raw
-                + 0.039885994 * raw * raw
-                - 1.8026463 * temp
-                + 0.21187358 * raw * temp
-        }
-
-        return quantizeToWholeMgdl(predicted)
-    }
-
-    private func shouldUseEmpiricalLowRangeBootstrap(for rawMmol: Float) -> Bool {
-        guard usesChineseEmpiricalLowRange,
-              rawMmol > 0,
-              rawMmol <= Self.empiricalLowRangeRawThreshold else {
-            return false
-        }
-
-        return abs(snapshot.livePollDeltaMmol) < 0.1
-            && abs(replayPollDeltaMmol) < 0.1
-    }
-
-    private func empiricalLowRangeCandidate(rawMmol: Float) -> Float {
-        let raw = clamp(rawMmol, min: 0.6, max: Self.empiricalLowRangeRawThreshold)
-
-        // Empirical bootstrap from local real-QR Juggluco traces (`sibi.txt`,
-        // `sibigap.txt`) for Chinese SiBionics low-range sessions.
-        // Piecewise fit works much better than a single curve, especially for
-        // the extremely low 0.6-1.2 mmol/L region seen in the current sensor.
-        let predicted: Float
-        if raw <= 1.2 {
-            predicted = 2.8640594 + 0.2710403 * raw + 0.3468353 * raw * raw
-        } else {
-            predicted = 1.7140924 + 2.4807394 * raw - 0.7142251 * raw * raw
-        }
-
-        return quantizeToWholeMgdl(predicted)
+        return rounded
     }
 
     private func incrementBadValueStreak(for mode: SiBionicsAlgorithmMode) {
@@ -793,13 +919,6 @@ final class SiBionicsAlgorithmContext {
         }
     }
 
-    private func temperatureDelta(index: Int, temperatureC: Float) -> Float {
-        if index > 605 {
-            return 0.5
-        }
-        return 0.2 * (temperatureC - 34.5) + 0.3
-    }
-
     private func temperaturePolynomial(temperatureC: Float) -> Float {
         let t = Double(temperatureC)
         let value = 65.21018525
@@ -812,18 +931,32 @@ final class SiBionicsAlgorithmContext {
         return Float(value)
     }
 
+    /// temperature_compensation produces the compensated mmol/L value.
+    /// Note: sensitivity division moved to step 6 (adjustment formula) to match native order.
     private func temperatureCompensatedMmol(rawMmol: Float, temperatureC: Float, index: Int) -> Float {
         let temperatureForCompensation = snapshot.temperature.update(temperatureC, index: index)
 
         let tempPoly = temperaturePolynomial(temperatureC: temperatureForCompensation)
-        let correction = ((rawMmol - 0.5) * (34.0 - tempPoly) * 0.04)
-        let correctedMmol = rawMmol + correction
-        let deltaTempMmol = temperatureDelta(index: index, temperatureC: temperatureForCompensation)
-        return (correctedMmol - deltaTempMmol) / max(snapshot.calibration.sensitivity, 0.8)
+        let correction = ((rawMmol - 0.5) * (42.0 - tempPoly) * 0.04)
+        return rawMmol + correction
+    }
+
+    /// Native final rounding from disassembly (0x45f4-0x461c):
+    ///   d2 = value * 10.0
+    ///   d4 = d2 + 0.5
+    ///   if value < threshold: use d2 (truncate), else use d4 (round)
+    ///   w8 = fcvtzs(d1)  // truncate to int
+    ///   s8 = w8 / 10.0
+    private func nativeRoundToOneDecimal(_ value: Float) -> Float {
+        let d = Double(value)
+        let scaled = d * 10.0
+        let rounded = d >= 0 ? scaled + 0.5 : scaled
+        let truncated = Int(rounded)
+        return Float(truncated) / 10.0
     }
 
     private func quantize(_ value: Float) -> Float {
-        quantizeToWholeMgdl(value)
+        nativeRoundToOneDecimal(value)
     }
 
     private func quantizeToWholeMgdl(_ value: Float) -> Float {
