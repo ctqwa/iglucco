@@ -141,7 +141,10 @@ final class SensorViewModel: ObservableObject {
         // Repository sensors
         repository.$activeSensors
             .receive(on: DispatchQueue.main)
-            .assign(to: &$sensors)
+            .sink { [weak self] sensors in
+                self?.sensors = self?.normalizedDisplayedSensors(sensors) ?? sensors
+            }
+            .store(in: &cancellables)
 
         repository.$currentSensorSerial
             .receive(on: DispatchQueue.main)
@@ -222,6 +225,48 @@ final class SensorViewModel: ObservableObject {
         loadCalibrations()
     }
 
+    private func normalizedDisplayedSensors(_ sensors: [SensorInfo]) -> [SensorInfo] {
+        var bestByKey: [String: SensorInfo] = [:]
+
+        for sensor in sensors {
+            let key: String
+            if sensor.type == .aidex {
+                key = "aidex:\(AiDexSerialCrypto.stripPrefix(sensor.serial))"
+            } else {
+                key = "\(sensor.type.rawValue):\(sensor.serial)"
+            }
+
+            if let existing = bestByKey[key] {
+                let existingCanonical = existing.type == .aidex && existing.serial == AiDexSerialCrypto.stripPrefix(existing.serial)
+                let candidateCanonical = sensor.type == .aidex && sensor.serial == AiDexSerialCrypto.stripPrefix(sensor.serial)
+
+                let shouldReplace: Bool
+                if existingCanonical != candidateCanonical {
+                    shouldReplace = candidateCanonical
+                } else if existing.startDateVerified != sensor.startDateVerified {
+                    shouldReplace = sensor.startDateVerified
+                } else if existing.isActive != sensor.isActive {
+                    shouldReplace = sensor.isActive
+                } else {
+                    shouldReplace = sensor.startDate > existing.startDate
+                }
+
+                if shouldReplace {
+                    bestByKey[key] = sensor
+                }
+            } else {
+                bestByKey[key] = sensor
+            }
+        }
+
+        return bestByKey.values.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive {
+                return lhs.isActive && !rhs.isActive
+            }
+            return lhs.startDate > rhs.startDate
+        }
+    }
+
     func selectSensor(_ sensor: SensorInfo) {
         selectedSensor = sensor
     }
@@ -294,7 +339,10 @@ final class SensorViewModel: ObservableObject {
 
         // If the device has a sensor type, register it
         if let sensorType = device.sensorType {
-            let info = SensorInfo(serial: device.name, type: sensorType, startDateVerified: false)
+            let serial = sensorType == .aidex
+                ? AiDexSerialCrypto.stripPrefix(device.name)
+                : device.name
+            let info = SensorInfo(serial: serial, type: sensorType, startDateVerified: false)
             repository.addSensor(info)
         }
     }
@@ -544,6 +592,55 @@ final class SensorViewModel: ObservableObject {
         } else {
             showError("Could not send reset command. Make sure the sensor is connected.")
         }
+    }
+
+    // MARK: - Algorithm Reload
+
+    @Published var isReloadingAlgorithm: Bool = false
+    @Published var algorithmReloadMessage: String?
+
+    /// Re-run the SiBionics algorithm over all persisted readings for the current sensor.
+    /// This creates a fresh algorithm context and replays every reading through the pipeline.
+    func reloadAlgorithm() {
+        let defaults = UserDefaults.standard
+        guard let serial = defaults.string(forKey: "last_sensor_serial"), !serial.isEmpty else {
+            algorithmReloadMessage = "No active sensor"
+            return
+        }
+        guard defaults.string(forKey: "last_sensor_type") == SensorType.sibionics.rawValue else {
+            algorithmReloadMessage = "Only supported for SiBionics sensors"
+            return
+        }
+
+        isReloadingAlgorithm = true
+        algorithmReloadMessage = nil
+
+        // Derive short code — prefer stored override, fall back to BLE name derivation
+        let shortCode: String
+        if let override = defaults.string(forKey: "sibionics_short_code_override_\(serial)") {
+            let normalized = override.uppercased().filter { $0.isLetter || $0.isNumber }
+            shortCode = normalized.count == 8 ? normalized : (SiBionicsSensitivityDecoder.deriveShortCode(fromBLEName: serial) ?? "GEPD802J")
+        } else {
+            shortCode = SiBionicsSensitivityDecoder.deriveShortCode(fromBLEName: serial) ?? "GEPD802J"
+        }
+
+        let sensitivity = SiBionicsSensitivityDecoder.sensitivity(for: shortCode)
+        let algorithmContext = SiBionicsAlgorithmContext(serial: serial)
+        algorithmContext.configure(shortCode: shortCode, sensitivity: sensitivity, useChineseEmpiricalLowRange: true)
+
+        let lastKnownIndex = defaults.integer(forKey: "sibionics_last_index_\(serial)")
+        let readingCount = repository.getReadingCount(for: serial)
+        let startIndex = max(lastKnownIndex - readingCount, 1)
+
+        let updated = repository.replayAllSiBionicsDisplayHistory(
+            for: serial,
+            startIndex: startIndex,
+            algorithmContext: algorithmContext
+        )
+
+        isReloadingAlgorithm = false
+        algorithmReloadMessage = "Replayed \(readingCount) readings (updated \(updated)), sens=\(String(format: "%.2f", sensitivity)), code=\(shortCode)"
+        dlog("[SensorVM] Algorithm reload: serial=\(serial) shortCode=\(shortCode) sens=\(sensitivity) updated=\(updated)/\(readingCount)")
     }
 
     /// Open the system Bluetooth settings (macOS only).

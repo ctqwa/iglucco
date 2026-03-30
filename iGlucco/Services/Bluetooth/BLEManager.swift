@@ -81,6 +81,7 @@ final class BLEManager: NSObject, ObservableObject {
     private var lastBroadcastStoreTime: Date?
     private var broadcastTargetName: String?
     private var broadcastSensorInfoEmitted: Bool = false
+    private var shouldResumeBroadcastScanning: Bool = false
 
     // MARK: Callbacks
 
@@ -418,6 +419,7 @@ final class BLEManager: NSObject, ObservableObject {
         lastBroadcastTime = nil
         broadcastTargetName = nil
         broadcastSensorInfoEmitted = false
+        shouldResumeBroadcastScanning = false
 
         // Mark sensor as expired in the repository
         if !serial.isEmpty {
@@ -875,6 +877,8 @@ final class BLEManager: NSObject, ObservableObject {
             return
         }
 
+        shouldResumeBroadcastScanning = true
+
         // Determine target
         broadcastTargetName = targetName
             ?? UserDefaults.standard.string(forKey: "last_sensor_serial")
@@ -895,10 +899,13 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     /// Stop broadcast glucose scanning.
-    func stopBroadcastScanning() {
+    func stopBroadcastScanning(clearResumeIntent: Bool = true) {
         guard isBroadcastScanning else { return }
         centralManager.stopScan()
         isBroadcastScanning = false
+        if clearResumeIntent {
+            shouldResumeBroadcastScanning = false
+        }
         dlog("BLE-BCAST: Stopped broadcast scanning")
     }
 
@@ -1034,7 +1041,6 @@ extension BLEManager: CBCentralManagerDelegate {
             dlog("BLE: Bluetooth powered on")
             // Start broadcast scanning immediately — this gives us glucose
             // from advertisements without needing a GATT connection
-            startBroadcastScanning()
             // Also try to reconnect via GATT for metadata/history
             autoReconnect()
         case .poweredOff:
@@ -1173,7 +1179,7 @@ extension BLEManager: CBCentralManagerDelegate {
         // Stop scanning to reduce noise and power usage.
         if isBroadcastScanning {
             dlog("BLE: Stopping broadcast scanning (macOS won't deliver ads from connected peripheral)")
-            stopBroadcastScanning()
+            stopBroadcastScanning(clearResumeIntent: false)
         }
 
         // Route to sensor-specific manager
@@ -1294,7 +1300,7 @@ extension BLEManager: CBCentralManagerDelegate {
         // Restart broadcast scanning immediately — provides glucose data from advertisements
         // as a bridge during the reconnect gap. macOS only delivers advertisements from
         // disconnected peripherals, so this is useful precisely when GATT is down.
-        if !isEncryptionReconnect {
+        if !isEncryptionReconnect && shouldResumeBroadcastScanning {
             startBroadcastScanning()
         }
 

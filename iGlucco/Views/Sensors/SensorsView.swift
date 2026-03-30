@@ -48,6 +48,28 @@ struct SensorsView: View {
                             get: { viewModel.chartShowDelta },
                             set: { viewModel.setChartShowDelta($0) }
                         ))
+
+                        if viewModel.activeSensor?.type == .sibionics {
+                            Button {
+                                viewModel.reloadAlgorithm()
+                            } label: {
+                                HStack {
+                                    Label("Reload Algorithm", systemImage: "arrow.triangle.2.circlepath")
+                                    if viewModel.isReloadingAlgorithm {
+                                        Spacer()
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(viewModel.isReloadingAlgorithm)
+
+                            if let msg = viewModel.algorithmReloadMessage {
+                                Text(msg)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
 
