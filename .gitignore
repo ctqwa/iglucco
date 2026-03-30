@@ -1,30 +1,36 @@
-# Xcode
-build/
-DerivedData/
-*.xcworkspace
-xcuserdata/
-*.xcodeproj/xcuserdata/
-*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
-
-# SPM
-.build/
-.swiftpm/
-
 # macOS
 .DS_Store
-**/.DS_Store
 
-# Backup copies (pre-refactor snapshots)
-iGlucco copy/
-iGlucco copy 2/
-iGlucco copy 3/
+# Xcode build products
+build/
+DerivedData/
 
-# Scratch/temp files
-rawcontext.txt
+# Xcode user data
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcuserdata/
 
-# Python
-__pycache__/
-*.pyc
+# Per-user Xcode project/workspace settings
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
 
-# Vendor (third-party binaries / IPA files — too large for git)
-vendor/
+# SwiftPM
+.build/
+
+# Optional: keep this tracked if your team wants reproducible deps
+# Package.resolved
+
+# Archives / symbols
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# Editors
+*.swp
+*.swo
