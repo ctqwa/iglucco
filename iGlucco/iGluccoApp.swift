@@ -96,6 +96,10 @@ struct iGluccoApp: App {
         repo.migrateSiBionicsAlgorithmContextV6IfNeeded()
         repo.migrateSiBionicsAlgorithmContextV7IfNeeded()
         repo.migrateSiBionicsAdjustmentTreeV16IfNeeded()
+        repo.migrateSiBionicsAlgorithmV17IfNeeded()
+        repo.migrateSiBionicsCalibrationV18IfNeeded()
+        repo.migrateSiBionicsCumulativeF3GapV19IfNeeded()
+        repo.migrateSiBionicsDuplicateReadingsIfNeeded()
 
         let defaults = UserDefaults.standard
         var replayedSiBionicsSerials = Set<String>()
@@ -132,6 +136,16 @@ struct iGluccoApp: App {
         let lastKnownIndex = defaults.integer(forKey: "sibionics_last_index_\(serial)")
         let readingCount = repo.getReadingCount(for: serial)
         let startIndex = max(lastKnownIndex - readingCount, 1)
+
+        // Diagnostic: show date range of persisted readings
+        let dateRange = repo.getReadingDateRange(for: serial)
+        dlog("[iGluccoApp] SiBionics replay: serial=\(serial) lastKnownIndex=\(lastKnownIndex) readingCount=\(readingCount) startIndex=\(startIndex)")
+        if let (earliest, latest) = dateRange {
+            dlog("[iGluccoApp] SiBionics date range: \(earliest) → \(latest)")
+        } else {
+            dlog("[iGluccoApp] SiBionics date range: no readings found")
+        }
+
         let updated = repo.replayAllSiBionicsDisplayHistory(
             for: serial,
             startIndex: startIndex,

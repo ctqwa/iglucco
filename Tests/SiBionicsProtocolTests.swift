@@ -466,7 +466,7 @@ final class SiBionicsPacketParserTests: XCTestCase {
             XCTAssertEqual(entry.trend, .stable)
             XCTAssertEqual(entry.reindex, 0)
             XCTAssertEqual(entry.glucoseMmolL, 7.2, accuracy: 0.01)
-            XCTAssertEqual(entry.glucoseMgdL, 7.2 * 18.0182, accuracy: 0.1)
+            XCTAssertEqual(entry.glucoseMgdL, 7.2 * 18.0, accuracy: 0.1)
             XCTAssertEqual(entry.temperatureC, 36.0, accuracy: 0.1)
         } else {
             XCTFail("Expected .glucoseData, got \(result)")
@@ -915,7 +915,7 @@ final class SiBionicsChinesePacketParserTests: XCTestCase {
             XCTAssertEqual(e.addtime, 0)
             XCTAssertTrue(e.isLive, "numOfUnreceived=0 means live reading")
             XCTAssertEqual(e.glucoseMmolL, 7.2, accuracy: 0.01)
-            XCTAssertEqual(e.glucoseMgdL, 7.2 * 18.0182, accuracy: 0.1)
+            XCTAssertEqual(e.glucoseMgdL, 7.2 * 18.0, accuracy: 0.1)
             XCTAssertEqual(e.temperatureC, 36.0, accuracy: 0.01)
         } else {
             XCTFail("Expected .glucoseData, got \(result)")

@@ -34,20 +34,32 @@ struct SensorsView: View {
                         }
 
                         // Chart mode toggles — per-sensor, shown under the active sensor card
-                        Toggle("Auto (Calibrated)", isOn: Binding(
-                            get: { viewModel.chartShowAuto },
-                            set: { viewModel.setChartShowAuto($0) }
-                        ))
+                        chartModeRow(
+                            title: "Auto (Calibrated)",
+                            isOn: Binding(
+                                get: { viewModel.chartShowAuto },
+                                set: { viewModel.setChartShowAuto($0) }
+                            ),
+                            mode: .auto
+                        )
 
-                        Toggle("Raw", isOn: Binding(
-                            get: { viewModel.chartShowRaw },
-                            set: { viewModel.setChartShowRaw($0) }
-                        ))
+                        chartModeRow(
+                            title: "Raw",
+                            isOn: Binding(
+                                get: { viewModel.chartShowRaw },
+                                set: { viewModel.setChartShowRaw($0) }
+                            ),
+                            mode: .raw
+                        )
 
-                        Toggle("Sensor (Pre-Cal)", isOn: Binding(
-                            get: { viewModel.chartShowDelta },
-                            set: { viewModel.setChartShowDelta($0) }
-                        ))
+                        chartModeRow(
+                            title: "Sensor (Pre-Cal)",
+                            isOn: Binding(
+                                get: { viewModel.chartShowDelta },
+                                set: { viewModel.setChartShowDelta($0) }
+                            ),
+                            mode: .sensor
+                        )
 
                         if viewModel.activeSensor?.type == .sibionics {
                             Button {
@@ -664,6 +676,32 @@ struct SensorsView: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
+            }
+        }
+    }
+
+    private func chartModeRow(title: String, isOn: Binding<Bool>, mode: DashboardPrimaryDisplayMode) -> some View {
+        HStack(spacing: 12) {
+            Toggle(isOn: isOn) {
+                Text(title)
+            }
+            .toggleStyle(.checkbox)
+
+            Spacer(minLength: 8)
+
+            if isOn.wrappedValue {
+                Button {
+                    viewModel.setPrimaryDisplayMode(mode)
+                } label: {
+                    Text(viewModel.primaryDisplayMode == mode ? "MAIN" : "Set Main")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(viewModel.primaryDisplayMode == mode ? Color.accentColor : Color.secondary.opacity(0.14))
+                        .foregroundStyle(viewModel.primaryDisplayMode == mode ? Color.white : Color.secondary)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
             }
         }
     }

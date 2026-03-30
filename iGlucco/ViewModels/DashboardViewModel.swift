@@ -6,6 +6,32 @@ import Foundation
 import Combine
 import SwiftUI
 
+extension Notification.Name {
+    static let dashboardPrimaryDisplayModeChanged = Notification.Name("dashboardPrimaryDisplayModeChanged")
+}
+
+enum DashboardPrimaryDisplayMode: String, CaseIterable {
+    case auto
+    case raw
+    case sensor
+
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .raw: return "Raw"
+        case .sensor: return "Sensor"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .raw: return "Raw"
+        case .sensor: return "Sensor"
+        }
+    }
+}
+
 /// Central ViewModel for the Dashboard screen.
 /// Manages current glucose display, chart data, trend info, sensor status, and alert state.
 /// Equivalent to Android DashboardViewModel.kt
@@ -16,6 +42,7 @@ final class DashboardViewModel: ObservableObject {
     @Published var currentGlucose: String = "--"
     @Published var secondaryGlucose: String = ""     // Secondary value (for combo modes: auto+raw, raw+auto)
     @Published var secondaryLabel: String = ""        // "Raw" or "Auto" label for the secondary value
+    @Published var primaryDisplayMode: DashboardPrimaryDisplayMode = .auto
     @Published var currentUnit: String = "mg/dL"
     @Published var currentTrend: GlucoseTrend = .notDetermined
     @Published var currentRate: Float = 0
@@ -40,6 +67,8 @@ final class DashboardViewModel: ObservableObject {
     @Published var sensorProgress: Float = 0
     @Published var sensorDaysDisplay: String = ""
     @Published var activeSensorCount: Int = 0
+    @Published var recentReadings: [GlucosePoint] = []
+    @Published var fullHistoryReadings: [GlucosePoint] = []
 
     // MARK: - Published State: Settings
 
@@ -100,6 +129,7 @@ final class DashboardViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] reading in
                 self?.updateCurrentReading(reading)
+                self?.refreshRecentReadings()
             }
             .store(in: &cancellables)
 
@@ -116,6 +146,7 @@ final class DashboardViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] sensors in
                 self?.updateSensorInfo(sensors)
+                self?.refreshRecentReadings()
             }
             .store(in: &cancellables)
 
@@ -129,6 +160,7 @@ final class DashboardViewModel: ObservableObject {
                 if let reading = self?.repository.currentReading {
                     self?.updateCurrentReading(reading)
                 }
+                self?.refreshRecentReadings()
             }
             .store(in: &cancellables)
 
@@ -154,15 +186,19 @@ final class DashboardViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .assign(to: &$chartShowDelta)
 
-        // Re-fetch when time range changes (so longer ranges load more data)
-        $selectedTimeRange
-            .dropFirst()
-            .removeDuplicates()
-            .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshChartData()
+        NotificationCenter.default.publisher(for: .dashboardPrimaryDisplayModeChanged)
+            .compactMap { $0.object as? String }
+            .compactMap(DashboardPrimaryDisplayMode.init(rawValue:))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in
+                self?.primaryDisplayMode = mode
+                if let reading = self?.repository.currentReading {
+                    self?.updateCurrentReading(reading)
+                }
+                self?.refreshRecentReadings()
             }
             .store(in: &cancellables)
+
     }
 
     private func bindBLEManager() {
@@ -215,24 +251,15 @@ final class DashboardViewModel: ObservableObject {
             return
         }
 
-        // Primary display value — always auto (calibrated)
-        let displayValue = reading.value
+        let displayValue = primaryDisplayValue(for: reading)
 
         currentGlucose = unit.format(displayValue)
         currentUnit = unit.label
         lastReadingTime = reading.timestamp
 
-        // Secondary display: show raw and/or sensor pre-cal when those toggles are on
-        if chartShowRaw && reading.rawValue > 0 {
-            secondaryGlucose = unit.format(reading.rawValue)
-            secondaryLabel = "Raw"
-        } else if chartShowDelta && reading.sensorGlucose > 0 {
-            secondaryGlucose = unit.format(reading.sensorGlucose)
-            secondaryLabel = "Sensor"
-        } else {
-            secondaryGlucose = ""
-            secondaryLabel = ""
-        }
+        let secondary = secondaryDisplay(for: reading)
+        secondaryGlucose = secondary?.value ?? ""
+        secondaryLabel = secondary?.label ?? ""
 
         // Trend
         if let rate = reading.rate {
@@ -363,6 +390,7 @@ final class DashboardViewModel: ObservableObject {
         isLoading = true
         repository.loadSensors()
         refreshChartData()
+        refreshRecentReadings()
     }
 
     func refreshChartData() {
@@ -398,6 +426,47 @@ final class DashboardViewModel: ObservableObject {
         refreshData()
     }
 
+    func setPrimaryDisplayMode(_ mode: DashboardPrimaryDisplayMode) {
+        primaryDisplayMode = mode
+        defaults.set(mode.rawValue, forKey: "dashboard_primary_display_mode")
+        NotificationCenter.default.post(name: .dashboardPrimaryDisplayModeChanged, object: mode.rawValue)
+        if let reading = repository.currentReading {
+            updateCurrentReading(reading)
+        }
+        refreshRecentReadings()
+    }
+
+    func loadFullHistory() {
+        fullHistoryReadings = repository.getHistory(since: .distantPast)
+    }
+
+    func readingValueText(_ reading: GlucosePoint) -> String {
+        let primaryValue = primaryDisplayValue(for: reading)
+        if chartShowAuto && chartShowRaw && reading.value > 0 && reading.rawValue > 0 {
+            let first = unit.format(primaryValue)
+            let secondValue = abs(primaryValue - reading.value) < 0.001 ? reading.rawValue : reading.value
+            let second = unit.format(secondValue)
+            return "\(first) / \(second)"
+        }
+        return unit.format(primaryValue)
+    }
+
+    func readingPrimaryValue(_ reading: GlucosePoint) -> Float {
+        primaryDisplayValue(for: reading)
+    }
+
+    func readingSubtitle(_ reading: GlucosePoint) -> String {
+        let pieces = [
+            reading.timestamp.formatted(date: .omitted, time: .shortened),
+            reading.rate.map { "\(($0 >= 0 ? "+" : "") + currentRateUnitText(abs($0)))/min" }
+        ].compactMap { $0 }
+        return pieces.joined(separator: "  •  ")
+    }
+
+    private func refreshRecentReadings() {
+        recentReadings = repository.getRecentHistory(limit: 10)
+    }
+
     // MARK: - Settings Persistence
 
     private func loadSettings() {
@@ -405,6 +474,58 @@ final class DashboardViewModel: ObservableObject {
            let theme = ThemeMode(rawValue: themeRaw) {
             themeMode = theme
         }
+
+        if let modeRaw = defaults.string(forKey: "dashboard_primary_display_mode"),
+           let mode = DashboardPrimaryDisplayMode(rawValue: modeRaw) {
+            primaryDisplayMode = mode
+        }
+    }
+
+    private func resolvedPrimaryMode(for reading: GlucosePoint) -> DashboardPrimaryDisplayMode {
+        switch primaryDisplayMode {
+        case .auto:
+            return .auto
+        case .raw:
+            return reading.rawValue > 0 ? .raw : .auto
+        case .sensor:
+            return reading.sensorGlucose > 0 ? .sensor : .auto
+        }
+    }
+
+    private func primaryDisplayValue(for reading: GlucosePoint) -> Float {
+        switch resolvedPrimaryMode(for: reading) {
+        case .auto: return reading.value
+        case .raw: return reading.rawValue
+        case .sensor: return reading.sensorGlucose
+        }
+    }
+
+    private func secondaryDisplay(for reading: GlucosePoint) -> (label: String, value: String)? {
+        let primaryMode = resolvedPrimaryMode(for: reading)
+
+        if chartShowAuto && chartShowRaw && reading.value > 0 && reading.rawValue > 0 {
+            let secondaryValue = primaryMode == .raw ? reading.value : reading.rawValue
+            let label = primaryMode == .raw ? "Auto" : "Raw"
+            return (label, unit.format(secondaryValue))
+        }
+
+        if primaryMode != .raw && chartShowRaw && reading.rawValue > 0 {
+            return ("Raw", unit.format(reading.rawValue))
+        }
+
+        if primaryMode != .sensor && chartShowDelta && reading.sensorGlucose > 0 {
+            return ("Sensor", unit.format(reading.sensorGlucose))
+        }
+
+        if primaryMode != .auto && chartShowAuto && reading.value > 0 {
+            return ("Auto", unit.format(reading.value))
+        }
+
+        return nil
+    }
+
+    private func currentRateUnitText(_ value: Float) -> String {
+        unit.format(value)
     }
 
     // MARK: - Glucose Color

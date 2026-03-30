@@ -17,6 +17,14 @@ import Foundation
 import CoreBluetooth
 import os.log
 
+// MARK: - Constants
+
+/// Conversion factor from mmol/L to mg/dL used by the native SiBionics algorithm.
+/// The native C++ code uses 18.0 (not the standard 18.0182): `const int mgdL = std::round(newvalue * convfactordL);`
+/// This affects rounding: round(8.8 * 18.0) = 158, but round(8.8 * 18.0182) = 159.
+/// Using 18.0 ensures our mg/dL values match the native output exactly.
+let kSiBionicsConvFactorDL: Float = 18.0
+
 // MARK: - BLE UUIDs
 
 enum SiBionicsUUID {
@@ -308,7 +316,7 @@ struct SiBionicsGlucoseEntry {
 
     /// Glucose in mg/dL
     var glucoseMgdL: Float {
-        Float(rawGlucose) / 10.0 * 18.0182
+        Float(rawGlucose) / 10.0 * kSiBionicsConvFactorDL
     }
 
     /// Temperature in degrees Celsius
@@ -550,7 +558,7 @@ enum SiBionicsChinesePacketParser {
         var glucoseMmolL: Float { Float(rawGlucose) / 10.0 }
 
         /// Glucose in mg/dL
-        var glucoseMgdL: Float { glucoseMmolL * 18.0182 }
+        var glucoseMgdL: Float { glucoseMmolL * kSiBionicsConvFactorDL }
 
         /// Temperature in °C
         var temperatureC: Float { Float(rawTemperature) / 10.0 }

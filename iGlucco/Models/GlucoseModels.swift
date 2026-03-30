@@ -189,7 +189,7 @@ enum TimeRange: String, CaseIterable, Codable {
         case .d3: return 72
         case .w1: return 168
         case .w2: return 336
-        case .all: return 432  // 18 days
+        case .all: return 720  // 30 days — covers any CGM sensor lifetime
         }
     }
 

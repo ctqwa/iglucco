@@ -42,6 +42,7 @@ final class SensorViewModel: ObservableObject {
     @Published var chartShowAuto: Bool = true
     @Published var chartShowRaw: Bool = false
     @Published var chartShowDelta: Bool = false
+    @Published var primaryDisplayMode: DashboardPrimaryDisplayMode = .auto
 
     // MARK: - Published State: UI
 
@@ -70,6 +71,7 @@ final class SensorViewModel: ObservableObject {
     #endif
     private var cancellables = Set<AnyCancellable>()
     private var pollingTimer: Timer?
+    private let defaults = UserDefaults.standard
 
     // MARK: - Init
 
@@ -163,6 +165,12 @@ final class SensorViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .assign(to: &$chartShowDelta)
 
+        NotificationCenter.default.publisher(for: .dashboardPrimaryDisplayModeChanged)
+            .compactMap { $0.object as? String }
+            .compactMap(DashboardPrimaryDisplayMode.init(rawValue:))
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$primaryDisplayMode)
+
         repository.$unit
             .receive(on: DispatchQueue.main)
             .assign(to: &$unit)
@@ -223,6 +231,10 @@ final class SensorViewModel: ObservableObject {
     func loadSensors() {
         repository.loadSensors()
         loadCalibrations()
+        if let modeRaw = defaults.string(forKey: "dashboard_primary_display_mode"),
+           let mode = DashboardPrimaryDisplayMode(rawValue: modeRaw) {
+            primaryDisplayMode = mode
+        }
     }
 
     private func normalizedDisplayedSensors(_ sensors: [SensorInfo]) -> [SensorInfo] {
@@ -291,6 +303,12 @@ final class SensorViewModel: ObservableObject {
 
     func setChartShowDelta(_ enabled: Bool) {
         repository.setChartLine(delta: enabled)
+    }
+
+    func setPrimaryDisplayMode(_ mode: DashboardPrimaryDisplayMode) {
+        primaryDisplayMode = mode
+        defaults.set(mode.rawValue, forKey: "dashboard_primary_display_mode")
+        NotificationCenter.default.post(name: .dashboardPrimaryDisplayModeChanged, object: mode.rawValue)
     }
 
     // MARK: - BLE Scanning

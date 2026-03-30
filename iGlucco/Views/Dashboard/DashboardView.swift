@@ -8,13 +8,13 @@ import SwiftUI
 /// Shows current glucose value, trend, chart, sensor info, and active alerts.
 struct DashboardView: View {
     @ObservedObject var viewModel: DashboardViewModel
+    @State private var showHistory = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    // Current glucose value
-                    glucoseHero
+                    heroHeader
 
                     // Secondary value (raw or auto) when in combo mode
                     if !viewModel.secondaryGlucose.isEmpty {
@@ -31,7 +31,7 @@ struct DashboardView: View {
                         }
                     }
 
-                    // Rate and sensor info
+                    // Rate info
                     infoRow
 
                     // Range indicator bar
@@ -62,9 +62,8 @@ struct DashboardView: View {
                         alertBanner
                     }
 
-                    // Sensor info card
-                    if let sensorType = viewModel.sensorType {
-                        sensorCard
+                    if viewModel.sensorType != nil {
+                        recentReadingsCard
                     }
 
                     Spacer(minLength: 20)
@@ -90,6 +89,9 @@ struct DashboardView: View {
                     ProgressView("Loading...")
                 }
             }
+            .navigationDestination(isPresented: $showHistory) {
+                DashboardHistoryView(viewModel: viewModel)
+            }
         }
     }
 
@@ -107,6 +109,19 @@ struct DashboardView: View {
         .padding(.top, 8)
     }
 
+    private var heroHeader: some View {
+        HStack(alignment: .center, spacing: 16) {
+            glucoseHero
+                .frame(maxWidth: .infinity)
+
+            if viewModel.sensorType != nil {
+                compactSensorCard
+                    .frame(width: 280)
+            }
+        }
+        .padding(.horizontal)
+    }
+
     private var infoRow: some View {
         HStack {
             // Rate of change
@@ -122,16 +137,6 @@ struct DashboardView: View {
             }
 
             Spacer()
-
-            // Sensor name
-            Label {
-                Text(viewModel.sensorName)
-                    .font(.caption)
-            } icon: {
-                Image(systemName: viewModel.sensorType?.sfSymbol ?? "sensor.tag.radiowaves.forward")
-                    .font(.caption)
-            }
-            .foregroundStyle(.secondary)
         }
         .padding(.horizontal)
     }
@@ -187,6 +192,84 @@ struct DashboardView: View {
         .padding(.horizontal)
     }
 
+    private var compactSensorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: viewModel.sensorType?.sfSymbol ?? "sensor.tag.radiowaves.forward")
+                    .foregroundStyle(.tint)
+                Text(viewModel.sensorName)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                SensorStatusBadge(status: viewModel.sensorStatus)
+            }
+
+            HStack {
+                Text("Day \(viewModel.sensorDaysDisplay)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(viewModel.sensorDaysRemaining)d remaining")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ProgressView(value: Double(viewModel.sensorProgress))
+                .tint(viewModel.sensorProgress > 0.9 ? .red : (viewModel.sensorProgress > 0.7 ? .orange : .green))
+        }
+        .padding(14)
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var recentReadingsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Recent Readings")
+                    .font(.headline)
+                Spacer()
+                Button("Full History") {
+                    viewModel.loadFullHistory()
+                    showHistory = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            if viewModel.recentReadings.isEmpty {
+                Text("No recent readings")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(viewModel.recentReadings.enumerated()), id: \.offset) { index, reading in
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(viewModel.readingValueText(reading))
+                                .font(.body.monospacedDigit().weight(.medium))
+                                .foregroundStyle(viewModel.color(for: viewModel.readingPrimaryValue(reading)))
+                            Text(viewModel.currentUnit)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(viewModel.readingSubtitle(reading))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 8)
+
+                        if index < viewModel.recentReadings.count - 1 {
+                            Divider()
+                        }
+                    }
+                }
+            }
+        }
+        .padding()
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal)
+    }
+
     private var connectionIndicator: some View {
         Group {
             switch viewModel.connectionState {
@@ -217,6 +300,53 @@ struct DashboardView: View {
         case .high, .risingFast: return .orange
         default: return .yellow
         }
+    }
+}
+
+private struct DashboardHistoryView: View {
+    @ObservedObject var viewModel: DashboardViewModel
+
+    var body: some View {
+        List {
+            ForEach(Array(viewModel.fullHistoryReadings.enumerated()), id: \.offset) { _, reading in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(viewModel.readingValueText(reading))
+                            .font(.body.monospacedDigit().weight(.medium))
+                        Text(viewModel.currentUnit)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(reading.timestamp.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let secondary = historySecondary(reading) {
+                        Text(secondary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .navigationTitle("History")
+        .onAppear {
+            viewModel.loadFullHistory()
+        }
+    }
+
+    private func historySecondary(_ reading: GlucosePoint) -> String? {
+        if viewModel.primaryDisplayMode == .raw && reading.value > 0 {
+            return "Auto \(viewModel.unit.format(reading.value)) \(viewModel.currentUnit)"
+        }
+
+        if viewModel.primaryDisplayMode != .raw && reading.rawValue > 0 && viewModel.chartShowRaw {
+            return "Raw \(viewModel.unit.format(reading.rawValue)) \(viewModel.currentUnit)"
+        }
+
+        return nil
     }
 }
 

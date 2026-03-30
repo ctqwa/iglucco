@@ -168,7 +168,7 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
     private var historyReplayInProgress = false
     private static let historyFlushInterval: TimeInterval = 15.0
     private static let historyFlushBatchSize = 1000
-    private static let historyReplayFlushBatchSize = 20_000
+    private static let historyReplayFlushBatchSize = 500
 
     /// Timeout timer for handshake phases / Chinese probe
     private var handshakeTimeout: Timer?
@@ -660,13 +660,19 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         var historyEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
         var sawLiveEntry = false
 
+        // Pre-scan for the live entry's index to prevent storing both live AND history
+        // for the same minute. Without this, the history entry (processed before the live)
+        // wouldn't match lastLiveIndexSeen (which is from the previous packet).
+        let currentLiveIndex = entries.first(where: { $0.isLive })?.index
+
         for entry in entries {
-            if !entry.isLive, !historyReplayInProgress, entry.index == lastLiveIndexSeen {
+            if !entry.isLive, !historyReplayInProgress,
+               (entry.index == lastLiveIndexSeen || entry.index == currentLiveIndex) {
                 continue
             }
 
             let rawValueMmolL = Float(entry.rawGlucose) / 10.0
-            let rawValueMgdL = rawValueMmolL * 18.0182
+            let rawValueMgdL = rawValueMmolL * kSiBionicsConvFactorDL
             let displayMmol: Float
             if entry.isLive {
                 displayMmol = algorithmContext?.process(
@@ -685,13 +691,13 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             } else {
                 displayMmol = algorithmContext?.displayUsingCurrentLiveDelta(rawMmol: rawValueMmolL) ?? rawValueMmolL
             }
-            let glucoseMgdL = displayMmol * 18.0182
+            let glucoseMgdL = displayMmol * kSiBionicsConvFactorDL
             let eventTime = entry.eventTime(now: now)
 
             // Do not filter valid-but-low readings here; dying sensors can legitimately
             // drift far below physiologic range. Only drop zero/negative values and
             // clearly impossible highs.
-            guard rawValueMgdL > 0 && glucoseMgdL < 500 else {
+            guard rawValueMgdL > 0 && glucoseMgdL > 0 && glucoseMgdL < 500 else {
                 dlog("[SiBionics-CN] SKIP invalid glucose display=\(String(format: "%.1f", glucoseMgdL)) raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL at index \(entry.index)")
                 continue
             }
@@ -911,13 +917,19 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         var historyEntries: [(timestamp: Date, value: Float, rawValue: Float, rawI1: Float, rawI2: Float, sensorGlucose: Float, sensorSerial: String)] = []
         var sawLiveEntry = false
 
+        // Pre-scan for the live entry's index to prevent storing both live AND history
+        // for the same minute. Without this, the history entry (processed before the live)
+        // wouldn't match lastLiveIndexSeen (which is from the previous packet).
+        let currentLiveIndex = entries.first(where: { $0.reindex == 0 })?.index
+
         for entry in entries {
-            if entry.reindex > 0, !historyReplayInProgress, entry.index == lastLiveIndexSeen {
+            if entry.reindex > 0, !historyReplayInProgress,
+               (entry.index == lastLiveIndexSeen || entry.index == currentLiveIndex) {
                 continue
             }
 
             let rawValueMmolL = Float(entry.rawGlucose) / 10.0
-            let rawValueMgdL = rawValueMmolL * 18.0182
+            let rawValueMgdL = rawValueMmolL * kSiBionicsConvFactorDL
             let displayMmol: Float
             if entry.reindex == 0 {
                 displayMmol = algorithmContext?.process(
@@ -936,12 +948,12 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
             } else {
                 displayMmol = algorithmContext?.displayUsingCurrentLiveDelta(rawMmol: rawValueMmolL) ?? rawValueMmolL
             }
-            let glucoseMgdL = displayMmol * 18.0182
+            let glucoseMgdL = displayMmol * kSiBionicsConvFactorDL
 
             // Do not filter valid-but-low readings here; dying sensors can legitimately
             // drift far below physiologic range. Only drop zero/negative values and
             // clearly impossible highs.
-            guard rawValueMgdL > 0 && glucoseMgdL < 500 else {
+            guard rawValueMgdL > 0 && glucoseMgdL > 0 && glucoseMgdL < 500 else {
                 dlog("[SiBionics-V120] SKIP invalid glucose display=\(String(format: "%.1f", glucoseMgdL)) raw=\(String(format: "%.1f", rawValueMgdL)) mg/dL at index \(entry.index)")
                 continue
             }
@@ -1060,6 +1072,12 @@ final class SiBionicsSensorManager: NSObject, ObservableObject {
         )
         let source = SiBionicsSensitivityDecoder.tryDecode(shortCode: shortCode) != nil ? "decoded" : "fallback"
         dlog("[SiBionics] algorithm context configured: shortCode=\(shortCode) sensitivity=\(String(format: "%.2f", sensitivity)) source=\(source)")
+
+        // Persist the derived short code so startup replay can use it
+        // (BLE name derivation alone may produce wrong results for some serial formats)
+        if !sensorSerial.isEmpty {
+            UserDefaults.standard.set(shortCode, forKey: "sibionics_short_code_override_\(sensorSerial)")
+        }
     }
 
     private func deriveShortCodeForAlgorithm() -> String {

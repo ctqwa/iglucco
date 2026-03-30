@@ -2048,7 +2048,16 @@ final class AiDexSensorManager: NSObject, ObservableObject {
         let storedOffset = UserDefaults.standard.integer(forKey: storedKey)
         let fetchStart: UInt16
 
-        if storedOffset > 0, UInt16(storedOffset) >= briefStart, UInt16(storedOffset) < newest {
+        if storedOffset > 0, UInt16(storedOffset) >= newest {
+            let persistedCount = lookupPersistedReadingCount?(sensorSerial) ?? 0
+            dlog("[AIDEX] History already current at offset \(storedOffset) (newest=\(newest), DB has \(persistedCount) readings) — skipping history fetch")
+            briefHistoryEntries = []
+            rawHistoryEntries = []
+            historyBriefFetchComplete = true
+            historyRawFetchComplete = true
+            sendGetCalibrationRange()
+            return
+        } else if storedOffset > 0, UInt16(storedOffset) >= briefStart, UInt16(storedOffset) < newest {
             // Check if the stored offset is stale — e.g., SwiftData was cleared but UserDefaults wasn't.
             // If the offset implies we should have many readings but the DB has very few, force full refetch.
             let persistedCount = lookupPersistedReadingCount?(sensorSerial) ?? 0
